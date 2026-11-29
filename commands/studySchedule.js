@@ -22,7 +22,7 @@ function createStudyScheduleEmbed() {
 
 async function handleStudyScheduleCommand(message) {
     const normalized = message.content.toLowerCase().trim();
-    const commands = ["jadwal", "!jadwal", "schedule", "!schedule"];
+    const commands = ["r!jadwal", "r!schedule"];
 
     if (!commands.includes(normalized)) {
         return false;

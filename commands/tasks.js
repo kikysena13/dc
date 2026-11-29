@@ -39,7 +39,7 @@ function createTaskEmbed(member, mention) {
 
 async function handleTaskCommand(message) {
     const normalized = message.content.toLowerCase().trim();
-    const commands = ["!task", "task", "!tasks", "tasks", "!todo", "todo"];
+    const commands = ["r!task", "r!tasks", "r!todo"];
 
     if (!commands.includes(normalized)) {
         return false;

@@ -899,15 +899,15 @@ function parseStayCommand(content) {
     const first = parts[0].toLowerCase();
     const rest = parts.slice(1);
 
-    if (first === "!jaga" && rest.length === 0) {
+    if (first === "r!jaga" && rest.length === 0) {
         return { action: "start", alias: "jaga", channelArg: null };
     }
 
-    if ((first === "!unstay" || first === "unstay") && rest.length === 0) {
+    if (first === "r!unstay" && rest.length === 0) {
         return { action: "off", alias: first };
     }
 
-    if (first !== "!stay" && first !== "stay") {
+    if (first !== "r!stay") {
         return null;
     }
 
@@ -928,7 +928,7 @@ function parseStayCommand(content) {
         return { action: "help", alias: first };
     }
 
-    if (first === "!stay" && rest.length === 1) {
+    if (rest.length === 1) {
         const mentionMatch = rest[0].match(/^<#(\d+)>$|^(\d{15,25})$/);
         if (mentionMatch) {
             return {
@@ -967,10 +967,10 @@ async function handleStayCommand(message) {
     if (parsed.action === "help") {
         await message.reply([
             "📌 **Panduan Command Stay 24/7 Permanen**",
-            "• `!stay` / `stay` — Bot masuk ke voice channel kamu dan stay 24/7 selamanya (auto-reconnect & auto-rejoin setelah restart).",
-            "• `!stay <#channel atau ID>` — Bot langsung stay 24/7 di voice channel tertentu.",
-            "• `!stay status` — Cek status mode stay 24/7 saat ini.",
-            "• `!stay off` / `!unstay` / `!leave` — Matikan mode stay 24/7 dan keluarkan bot dari voice."
+            "• `r!stay` — Bot masuk ke voice channel kamu dan stay 24/7 selamanya (auto-reconnect & auto-rejoin setelah restart).",
+            "• `r!stay <#channel atau ID>` — Bot langsung stay 24/7 di voice channel tertentu.",
+            "• `r!stay status` — Cek status mode stay 24/7 saat ini.",
+            "• `r!stay off` / `r!unstay` / `r!leave` — Matikan mode stay 24/7 dan keluarkan bot dari voice."
         ].join("\n"));
         return true;
     }
@@ -978,7 +978,7 @@ async function handleStayCommand(message) {
     if (parsed.action === "status") {
         const target = getStayTarget(message.guild.id);
         if (!target) {
-            await message.reply("ℹ️ Mode **Stay 24/7** sedang **NONAKTIF**. Masuk voice channel lalu ketik `!stay` untuk mengaktifkan.");
+            await message.reply("ℹ️ Mode **Stay 24/7** sedang **NONAKTIF**. Masuk voice channel lalu ketik `r!stay` untuk mengaktifkan.");
             return true;
         }
 
@@ -1003,7 +1003,7 @@ async function handleStayCommand(message) {
         if (target.lastError) {
             lines.push(`• Error Terakhir: \`${target.lastError}\``);
         }
-        lines.push("• Ketik `!stay off` atau `!unstay` jika ingin mematikan.");
+        lines.push("• Ketik `r!stay off` atau `r!unstay` jika ingin mematikan.");
 
         await message.reply(lines.join("\n"));
         return true;
@@ -1028,7 +1028,7 @@ async function handleStayCommand(message) {
     if (!voiceChannel) {
         await message.reply(parsed.channelArg
             ? "❌ Voice channel tidak ditemukan. Pastikan mention/ID voice channel benar."
-            : "❌ Kamu harus masuk ke voice channel dulu (atau ketik `!stay <#channel>`).");
+            : "❌ Kamu harus masuk ke voice channel dulu (atau ketik `r!stay <#channel>`).");
         return true;
     }
 
@@ -1059,15 +1059,15 @@ async function handleStayCommand(message) {
                 : "✅ Bot sudah berada di voice channel dan akan tetap di sana selamanya (24/7).");
         } else if (wasStayingElsewhere) {
             await message.reply(
-                `✅ Bot pindah ke **${voiceChannel.name}** dan sekarang aktif **Stay 24/7 selamanya**! Bot akan otomatis reconnect jika terputus atau bot restart. Ketik \`!stay off\` untuk berhenti.`
+                `✅ Bot pindah ke **${voiceChannel.name}** dan sekarang aktif **Stay 24/7 selamanya**! Bot akan otomatis reconnect jika terputus atau bot restart. Ketik \`r!stay off\` untuk berhenti.`
             );
         } else if (connected) {
             await message.reply(
-                `✅ Bot masuk ke **${voiceChannel.name}** dan sekarang aktif **Stay 24/7 selamanya**! Bot akan tetap di sana meskipun semua member keluar, otomatis balik jika terputus/dipindahkan, dan otomatis join lagi jika bot restart. Ketik \`!stay off\` untuk berhenti.`
+                `✅ Bot masuk ke **${voiceChannel.name}** dan sekarang aktif **Stay 24/7 selamanya**! Bot akan tetap di sana meskipun semua member keluar, otomatis balik jika terputus/dipindahkan, dan otomatis join lagi jika bot restart. Ketik \`r!stay off\` untuk berhenti.`
             );
         } else {
             await message.reply(
-                `✅ Bot sudah berada di **${voiceChannel.name}** dan aktif **Stay 24/7 selamanya**. Ketik \`!stay off\` jika ingin keluar.`
+                `✅ Bot sudah berada di **${voiceChannel.name}** dan aktif **Stay 24/7 selamanya**. Ketik \`r!stay off\` jika ingin keluar.`
             );
         }
     } catch (error) {

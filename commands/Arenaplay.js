@@ -104,7 +104,7 @@ function createArenaEventBanner() {
 }
 
 async function handleArenaEventCommand(message) {
-    const commandMatch = message.content.match(/^(!arenaevent)(?:\s|$)/i);
+    const commandMatch = message.content.trim().match(/^r!(arenaevent)(?:\s|$)/i);
 
     if (!commandMatch) {
         return false;
@@ -115,9 +115,9 @@ async function handleArenaEventCommand(message) {
         return true;
     }
 
-    const eventDetails = message.content.slice(commandMatch[0].length).trim();
+    const eventDetails = message.content.trim().slice(commandMatch[0].length).trim();
     if (!eventDetails) {
-        await message.reply("Gunakan: `!arenaevent nama event | jadwal atau informasi event`");
+        await message.reply("Gunakan: `r!arenaevent nama event | jadwal atau informasi event`");
         return true;
     }
 
@@ -142,7 +142,7 @@ async function handleRulesCommand(message) {
     const content = message.content.toLowerCase().trim();
     const args = content.split(/\s+/);
     const command = args[0];
-    const validCommands = ["!rules", "!rule", "rules", "rule"];
+    const validCommands = ["r!rules", "r!rule"];
 
     if (!validCommands.includes(command)) {
         return false;

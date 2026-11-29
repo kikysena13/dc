@@ -197,25 +197,25 @@ function createMessage(content, voiceChannel, replyError = null) {
 }
 
 async function run() {
-    // 1. Unrelated chat messages containing "stay" must NOT trigger the command.
-    for (const text of ["stay safe guys", "stay tune ya", "hello", "!stay something random"]) {
+    // 1. Unrelated chat messages and old ! / bare prefixes must NOT trigger the command.
+    for (const text of ["stay safe guys", "stay", "!stay", "!stay off", "hello", "r!stay something random"]) {
         const msg = createMessage(text, voiceChannel1);
         assert.strictEqual(await handleStayCommand(msg), false, `"${text}" should not trigger stay`);
         assert.deepStrictEqual(msg.replies, []);
     }
 
-    // 2. !stay without being in voice prompts clearly.
-    const noVoice = createMessage("!stay", null);
+    // 2. r!stay without being in voice prompts clearly.
+    const noVoice = createMessage("r!stay", null);
     assert.strictEqual(await handleStayCommand(noVoice), true);
     assert.match(noVoice.replies[0], /harus masuk ke voice channel/);
 
-    // 3. !stay help works.
-    const helpMsg = createMessage("!stay help", null);
+    // 3. R!stay help works (case-insensitive prefix R!).
+    const helpMsg = createMessage("R!stay help", null);
     assert.strictEqual(await handleStayCommand(helpMsg), true);
     assert.match(helpMsg.replies[0], /Stay 24\/7/);
 
-    // 4. Bare `!stay` uses the member's current voice channel and persists it.
-    const stayMsg = createMessage("!stay", voiceChannel1);
+    // 4. `r!stay` uses the member's current voice channel and persists it.
+    const stayMsg = createMessage("r!stay", voiceChannel1);
     assert.strictEqual(await handleStayCommand(stayMsg), true);
     assert.strictEqual(joinCount, 1);
     assert.deepStrictEqual(joinOptions, {
@@ -232,20 +232,20 @@ async function run() {
     assert.match(stayMsg.replies[0], /Stay 24\/7 selamanya/);
 
     // 5. Rejects non-voice channel target.
-    const badChannelMsg = createMessage(`!stay <#${textChannel.id}>`, null);
+    const badChannelMsg = createMessage(`r!stay <#${textChannel.id}>`, null);
     assert.strictEqual(await handleStayCommand(badChannelMsg), true);
     assert.match(badChannelMsg.replies[0], /bukan voice channel/);
 
-    // 6. !stay <#channelId> moves stay target to voiceChannel2 and updates persistence.
-    const moveMsg = createMessage(`!stay <#${voiceChannel2.id}>`, null);
+    // 6. R!stay <#channelId> moves stay target to voiceChannel2 and updates persistence.
+    const moveMsg = createMessage(`R!stay <#${voiceChannel2.id}>`, null);
     assert.strictEqual(await handleStayCommand(moveMsg), true);
     assert.strictEqual(joinCount, 2);
     assert.strictEqual(getStayTarget(guild.id).channelId, voiceChannel2.id);
     assert.strictEqual(readStayStore()[guild.id].channelId, voiceChannel2.id);
     assert.match(moveMsg.replies[0], /pindah ke \*\*VIP Lounge\*\*/);
 
-    // 7. !stay status reports active state.
-    const statusMsg = createMessage("!stay status", null);
+    // 7. r!stay status reports active state.
+    const statusMsg = createMessage("r!stay status", null);
     assert.strictEqual(await handleStayCommand(statusMsg), true);
     assert.match(statusMsg.replies[0], /AKTIF/);
     assert.match(statusMsg.replies[0], /VIP Lounge/);
@@ -257,20 +257,21 @@ async function run() {
     await new Promise(resolve => setTimeout(resolve, 1150));
     assert.strictEqual(createdPlayers.length, playersBeforeIdle + 1, "silence keepalive should auto-restart after Idle");
 
-    // 9. Music coexistence: !play from another channel is blocked while staying.
-    const wrongChannelPlay = createMessage("!play lofi", voiceChannel1);
+    // 9. Music coexistence: r!play from another channel is blocked while staying (and old !play ignored).
+    assert.strictEqual(await handlePlayMusicCommand(createMessage("!play lofi", voiceChannel1)), false);
+    const wrongChannelPlay = createMessage("r!play lofi", voiceChannel1);
     assert.strictEqual(await handlePlayMusicCommand(wrongChannelPlay), true);
     assert.match(wrongChannelPlay.replies[0], /Stay 24\/7/);
 
-    // 10. Music coexistence: !stop while staying must NOT destroy connection and must resume silence keepalive.
+    // 10. Music coexistence: R!stop while staying must NOT destroy connection and must resume silence keepalive.
     const queue = getQueue(guild.id);
     queue.connection = currentConnection;
     queue.player = { stop() { this.stopped = true; } };
     queue.songs = [{ title: "Test Song" }];
     const destroysBeforeStop = destroyCount;
-    const stopMusicMsg = createMessage("!stop", voiceChannel2);
+    const stopMusicMsg = createMessage("R!stop", voiceChannel2);
     assert.strictEqual(await handlePlayMusicCommand(stopMusicMsg), true);
-    assert.strictEqual(destroyCount, destroysBeforeStop, "!stop must not destroy voice connection while stay is active");
+    assert.strictEqual(destroyCount, destroysBeforeStop, "r!stop must not destroy voice connection while stay is active");
     assert.strictEqual(isStayActive(guild.id), true);
     assert.match(stopMusicMsg.replies[0], /tetap stay 24\/7/);
 
@@ -349,23 +350,23 @@ async function run() {
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.strictEqual(joinCount, joinsBeforeReconcile + 1, "reconcileStayConnections should heal missing voice connection");
 
-    // 16. !stay off disables stay, removes persisted entry, and disconnects.
-    const offMsg = createMessage("!stay off", null);
+    // 16. r!stay off disables stay, removes persisted entry, and disconnects.
+    const offMsg = createMessage("r!stay off", null);
     assert.strictEqual(await handleStayCommand(offMsg), true);
     assert.strictEqual(isStayActive(guild.id), false);
     assert.strictEqual(currentConnection, null);
     assert.deepStrictEqual(readStayStore(), {});
     assert.match(offMsg.replies[0], /dimatikan/);
 
-    // 17. !stay status now shows inactive.
-    const inactiveStatus = createMessage("!stay status", null);
+    // 17. r!stay status now shows inactive.
+    const inactiveStatus = createMessage("R!stay status", null);
     assert.strictEqual(await handleStayCommand(inactiveStatus), true);
     assert.match(inactiveStatus.replies[0], /NONAKTIF/);
 
     // 18. A failed voice join must not become an unhandled rejection if its reply fails.
     failNextJoinCount = 1;
     const replyFailure = new Error("Channel is not cached");
-    const failedJoinMsg = createMessage(`!stay <#${voiceChannel1.id}>`, null, replyFailure);
+    const failedJoinMsg = createMessage(`r!stay <#${voiceChannel1.id}>`, null, replyFailure);
     assert.strictEqual(await handleStayCommand(failedJoinMsg), true);
     assert.strictEqual(isStayActive(guild.id), false);
 

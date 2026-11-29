@@ -102,10 +102,11 @@ async function run() {
     assert.strictEqual(periodicReport.clearedProcessedIds, 2);
     assert.strictEqual(getQueue("guild-active").songs.length, 1, "active music queue must not be cleared");
 
-    // 2. Unauthorized user cannot run !clearcache.
+    // 2. Old ! prefix must NOT trigger; unauthorized user cannot run r!clearcache.
+    assert.strictEqual(await handleClearCacheCommand({ content: "!clearcache" }), false);
     const unauthReplies = [];
     const unauthMsg = {
-        content: "!clearcache",
+        content: "r!clearcache",
         guild: { id: "guild-1" },
         member: { permissions: { has: () => false } },
         client: fakeClient,
@@ -117,10 +118,10 @@ async function run() {
     // 3. Unrelated message returns false.
     assert.strictEqual(await handleClearCacheCommand({ content: "hello" }), false);
 
-    // 4. Authorized admin can run !clearcache all and clear remaining cached messages.
+    // 4. Authorized admin can run R!clearcache all and clear remaining cached messages.
     const adminReplies = [];
     const adminMsg = {
-        content: "!clearcache all",
+        content: "R!clearcache all",
         guild: { id: "guild-1" },
         member: { permissions: { has: perm => perm === "MANAGE_GUILD" } },
         client: fakeClient,

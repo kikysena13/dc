@@ -37,21 +37,21 @@ function createRulesHelpEmbed() {
         .addFields(
             {
                 name: "📌 Penggunaan",
-                value: "`!rules` - Tampilkan embed rules default\n`!rules help` - Tampilkan bantuan command",
+                value: "`r!rules` - Tampilkan embed rules default\n`r!rules help` - Tampilkan bantuan command",
             },
             {
                 name: "⚙️ Contoh",
-                value: "`!rules`",
+                value: "`r!rules`",
             }
         )
-        .setFooter({ text: "Command: !rules" });
+        .setFooter({ text: "Command: r!rules" });
 }
 
 async function handleRulesCommand(message) {
     const content = message.content.toLowerCase().trim();
     const args = content.split(/\s+/);
     const command = args[0];
-    const validCommands = ["!rules", "!rule", "rules", "rule"];
+    const validCommands = ["r!rules", "r!rule"];
 
     if (!validCommands.includes(command)) {
         return false;

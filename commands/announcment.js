@@ -1,4 +1,5 @@
 const Discord = require("discord.js");
+const { parsePrefixedCommand } = require("./prefix");
 
 function createAnnouncementEmbed(text, author, title, color) {
 	return new Discord.MessageEmbed()
@@ -10,10 +11,10 @@ function createAnnouncementEmbed(text, author, title, color) {
 }
 
 async function handleAnnouncementCommand(message) {
-	const commandMatch = message.content.match(/^(!annoucnment|!arenaannouncmnet)(?:\s|$)/i);
-	const command = commandMatch?.[1]?.toLowerCase();
+	const parsed = parsePrefixedCommand(message.content);
+	const command = parsed?.command;
 
-	if (command !== "!annoucnment" && command !== "!arenaannouncmnet") {
+	if (command !== "annoucnment" && command !== "arenaannouncmnet") {
 		return false;
 	}
 
@@ -22,16 +23,16 @@ async function handleAnnouncementCommand(message) {
 		return true;
 	}
 
-	const announcement = message.content.slice(commandMatch[0].length).trim();
+	const announcement = parsed.rest;
 	if (!announcement) {
-		const usage = command === "!arenaannouncmnet"
-			? "!arenaannouncmnet isi pengumuman arena"
-			: "!annoucnment isi pengumuman update";
+		const usage = command === "arenaannouncmnet"
+			? "r!arenaannouncmnet isi pengumuman arena"
+			: "r!annoucnment isi pengumuman update";
 		await message.reply(`Gunakan: \`${usage}\``);
 		return true;
 	}
 
-	const isArenaAnnouncement = command === "!arenaannouncmnet";
+	const isArenaAnnouncement = command === "arenaannouncmnet";
 	await message.channel.send({
 		content: "@everyone",
 		embeds: [createAnnouncementEmbed(

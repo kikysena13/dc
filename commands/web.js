@@ -21,13 +21,13 @@ async function handleWebCommand(message) {
 	const content = message.content.toLowerCase().trim();
 	const command = content.split(/\s+/)[0];
 	const commandSettings = {
-		"!spenderlb": {
+		"r!spenderlb": {
 			view: "spending",
 			title: "Top Whell & Levia",
 			description: "Lihat leaderboard spending tertinggi untuk role Whell dan Levia.",
 			buttonLabel: "Buka Top Whell & Levia"
 		},
-		"!arenalb": {
+		"r!arenalb": {
 			view: "arena",
 			title: "Midnight Arena",
 			description: "Lihat bracket dan status turnamen Arena yang sedang berlangsung.",
@@ -41,7 +41,7 @@ async function handleWebCommand(message) {
 		buttonLabel: "Buka Leaderboard"
 	};
 	const settings = commandSettings[command] || defaultSettings;
-	const validCommands = ["!website", "!web", "!rank", "website", "web", "rank", ...Object.keys(commandSettings)];
+	const validCommands = ["r!website", "r!web", "r!rank", ...Object.keys(commandSettings)];
 
 	if (!validCommands.includes(command)) {
 		return false;

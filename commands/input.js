@@ -63,14 +63,14 @@ function extractBackgroundUrl(input) {
 async function handleInputCommand(message) {
     const parts = message.content.trim().split(/\s+/);
     const command = parts[0]?.toLowerCase();
-    const isBioCommand = ["!addinputbio", "addinputbio"].includes(command);
-    const isBackgroundCommand = ["!addinput", "addinput"].includes(command);
+    const isBioCommand = command === "r!addinputbio";
+    const isBackgroundCommand = command === "r!addinput";
     if (!isBioCommand && !isBackgroundCommand) return false;
 
     if (isBioCommand) {
         const bio = parts.slice(1).join(" ").trim();
         if (!bio || bio.length > 120) {
-            await message.reply("Bio harus berisi 1-120 karakter. Gunakan: `!addinputbio bio kamu`");
+            await message.reply("Bio harus berisi 1-120 karakter. Gunakan: `r!addinputbio bio kamu`");
             return true;
         }
         const synced = await setProfileBio(message.author.id, message.author.username, bio);

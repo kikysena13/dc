@@ -52,7 +52,7 @@ function createRoleInfoEmbed(roles) {
 
 async function handleRoleInfoCommand(message) {
 	const command = message.content.trim().toLowerCase().split(/\s+/)[0];
-	const validCommands = ["!roleml", "roleml"];
+	const validCommands = ["r!roleml"];
 
 	if (!validCommands.includes(command)) {
 		return false;

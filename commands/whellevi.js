@@ -219,18 +219,18 @@ function formatSpending(value, currency = "$") {
 function getHelpMessage() {
 	return [
 		"**Pencatatan spending WHELL/LEVIA**",
-		"`!whellevi add @member 150000 RP WHELL` - tambah spending",
-		"`!whellevi set @member $150000 LEVIA` - atur total spending",
-		"`!whellevi reset @member WHELL` - hapus poin role tersebut",
-		"`!whellevi resetall @member` - hapus total WHELL dan LEVIA",
-		"`!whellevi cek @member` - lihat total spending"
+		"`r!whellevi add @member 150000 RP WHELL` - tambah spending",
+		"`r!whellevi set @member $150000 LEVIA` - atur total spending",
+		"`r!whellevi reset @member WHELL` - hapus poin role tersebut",
+		"`r!whellevi resetall @member` - hapus total WHELL dan LEVIA",
+		"`r!whellevi cek @member` - lihat total spending"
 	].join("\n");
 }
 
 async function handleWhellLeviCommand(message) {
 	const parts = message.content.trim().split(/\s+/);
 	const command = parts[0]?.toLowerCase();
-	if (!["!whellevi", "whellevi", "!whelevi", "whelevi", "!spending", "spending"].includes(command)) return false;
+	if (!["r!whellevi", "r!whelevi", "r!spending"].includes(command)) return false;
 
 	if (!message.guild) {
 		await message.reply("Command ini hanya bisa digunakan di dalam server.");

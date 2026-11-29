@@ -160,7 +160,7 @@ function stopCacheCleanupScheduler() {
 async function handleClearCacheCommand(message, options = {}) {
     const parts = String(message.content || "").trim().toLowerCase().split(/\s+/);
     const command = parts[0];
-    if (!["!clearcache", "!cleancache"].includes(command)) {
+    if (!["r!clearcache", "r!cleancache"].includes(command)) {
         return false;
     }
 
@@ -188,7 +188,7 @@ async function handleClearCacheCommand(message, options = {}) {
         `• Queue musik idle: **${report.clearedMusicQueues}** dihapus`,
         `• Cache ID pesan: **${report.clearedProcessedIds}** dihapus`,
         `• Memori RAM (Heap): **${formatMB(report.memoryBefore.heapUsed)}** → **${formatMB(report.memoryAfter.heapUsed)}** (RSS: ${formatMB(report.memoryAfter.rss)})`,
-        forceAll ? "• Mode stay voice 24/7 & data tersimpan tetap aman." : "• Tip: gunakan `!clearcache all` jika ingin mereset semua riwayat AI Chat juga."
+        forceAll ? "• Mode stay voice 24/7 & data tersimpan tetap aman." : "• Tip: gunakan `r!clearcache all` jika ingin mereset semua riwayat AI Chat juga."
     ].join("\n"));
 
     return true;

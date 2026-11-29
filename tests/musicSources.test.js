@@ -22,11 +22,14 @@ const {
     extractYouTubePlaylistId,
     isSoundCloudUrl,
     isDirectAudioUrl,
+    parseHlsPlaylist,
+    createHlsInputStream,
     searchTrackMultiSource,
     resolvePlayableResource,
     getSpotifyOEmbedTitle,
     cleanupMusicSourcesCache
 } = require("../commands/musicSources");
+const { parsePrefixedCommand, hasPrefix } = require("../commands/prefix");
 
 function makeJsonResponse(body, status = 200) {
     return {
@@ -231,6 +234,57 @@ async function run() {
         }
     );
     assert.strictEqual(directResolved.resolvedSource, "Direct Audio");
+
+    // 8. SoundCloud fMP4 HLS playlist parser + Node segment streamer (init.mp4 + data*.m4s)
+    const sampleM3u8 = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        '#EXT-X-MAP:URI="https://cdn.sc.test/init.mp4"',
+        "#EXTINF:10.0,",
+        "https://cdn.sc.test/data000.m4s",
+        "#EXTINF:10.0,",
+        "data001.m4s"
+    ].join("\n");
+    const parsedHls = parseHlsPlaylist(sampleM3u8, "https://cdn.sc.test/playlist.m3u8");
+    assert.strictEqual(parsedHls.hasEncryption, false);
+    assert.strictEqual(parsedHls.initMapUrl, "https://cdn.sc.test/init.mp4");
+    assert.deepStrictEqual(parsedHls.segmentUrls, [
+        "https://cdn.sc.test/data000.m4s",
+        "https://cdn.sc.test/data001.m4s"
+    ]);
+
+    const hlsStream = await createHlsInputStream("https://cdn.sc.test/playlist.m3u8", {
+        fetchImpl: async (url, options) => {
+            assertAnonymousHeaders(options);
+            if (url === "https://cdn.sc.test/playlist.m3u8") return makeTextResponse(sampleM3u8);
+            if (url === "https://cdn.sc.test/init.mp4") return { ok: true, status: 200, async arrayBuffer() { return Buffer.from("INIT"); } };
+            if (url === "https://cdn.sc.test/data000.m4s") return { ok: true, status: 200, async arrayBuffer() { return Buffer.from("SEG0"); } };
+            if (url === "https://cdn.sc.test/data001.m4s") return { ok: true, status: 200, async arrayBuffer() { return Buffer.from("SEG1"); } };
+            return makeTextResponse("", 404);
+        }
+    });
+    const chunks = [];
+    for await (const chunk of hlsStream) {
+        chunks.push(Buffer.from(chunk));
+    }
+    assert.strictEqual(Buffer.concat(chunks).toString("utf8"), "INITSEG0SEG1");
+
+    // Encrypted HLS playlists must be detected and rejected
+    const encryptedHls = parseHlsPlaylist('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://key"\nseg.ts', "https://cdn.sc.test/p.m3u8");
+    assert.strictEqual(encryptedHls.hasEncryption, true);
+
+    // 9. Prefix helper accepts ONLY r! / R!
+    assert.strictEqual(hasPrefix("r!play komang"), true);
+    assert.strictEqual(hasPrefix("R!PLAY komang"), true);
+    assert.strictEqual(hasPrefix("!play komang"), false);
+    assert.strictEqual(hasPrefix("play komang"), false);
+    assert.deepStrictEqual(parsePrefixedCommand("R!play Komang Raim Laode"), {
+        command: "play",
+        args: ["komang", "raim", "laode"],
+        rawArgs: ["Komang", "Raim", "Laode"],
+        rest: "Komang Raim Laode"
+    });
+    assert.strictEqual(parsePrefixedCommand("!play komang"), null);
 
     cleanupMusicSourcesCache();
     console.log("Music sources (cookie-free) tests passed.");

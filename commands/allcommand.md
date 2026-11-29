@@ -2,6 +2,8 @@
 
 Dokumentasi ini mengikuti command yang aktif di `index.js` dan folder `commands/`.
 
+> **Prefix command teks:** hanya **`r!`** atau **`R!`** (contoh: `r!play`, `R!stay`, `r!help`). Semua `!` pada tabel di bawah diganti menjadi `r!` / `R!`.
+
 ## 🤖 AI Chat
 
 | Command | Fungsi |

@@ -12,6 +12,7 @@ const {
 } = require("@discordjs/voice");
 const play = require("play-dl");
 const SpotifyWebApi = require("spotify-web-api-node");
+const { parsePrefixedCommand } = require("./prefix");
 const {
     stopStay,
     isStayActive,
@@ -38,6 +39,7 @@ const {
 // Track connections that already have music lifecycle listeners attached so
 // reusing a long-lived 24/7 stay connection never leaks duplicate listeners.
 const attachedMusicConnections = new WeakSet();
+const IDLE_DISCONNECT_DELAY_MS = 60_000;
 
 // ===== SPOTIFY CONFIGURATION =====
 // Ganti dengan Spotify Client ID dan Secret Anda dari https://developer.spotify.com
@@ -271,6 +273,7 @@ function getQueue(guildId) {
             connection: null,
             textChannel: null,
             activeCleanup: null,
+            idleTimer: null,
             playing: false,
             loop: false,
             loopQueue: false,
@@ -278,6 +281,40 @@ function getQueue(guildId) {
         });
     }
     return queues.get(guildId);
+}
+
+function clearQueueIdleTimer(queue) {
+    if (!queue?.idleTimer) return;
+    clearTimeout(queue.idleTimer);
+    queue.idleTimer = null;
+}
+
+function scheduleIdleDisconnect(guildId, queue) {
+    clearQueueIdleTimer(queue);
+    queue.idleTimer = setTimeout(() => {
+        const currentQueue = queues.get(guildId);
+        if (!currentQueue) return;
+        currentQueue.idleTimer = null;
+        if (currentQueue.playing || currentQueue.songs.length > 0) return;
+
+        if (isStayActive(guildId)) {
+            queues.delete(guildId);
+            resumeStayAfterMusic(guildId);
+            return;
+        }
+
+        runQueueResourceCleanup(currentQueue);
+        const conn = currentQueue.connection || getVoiceConnection(guildId);
+        if (conn) {
+            try {
+                conn.destroy();
+            } catch (error) {
+                // Ignore destroy errors.
+            }
+        }
+        queues.delete(guildId);
+    }, IDLE_DISCONNECT_DELAY_MS);
+    queue.idleTimer.unref?.();
 }
 
 function runQueueResourceCleanup(queue) {
@@ -304,7 +341,7 @@ function createNowPlayingEmbed(song) {
             { name: "📻 Source", value: song.source || "Unknown", inline: true },
             { name: "🎧 Requested by", value: `<@${song.requestedBy}>`, inline: true }
         )
-        .setFooter({ text: "Use !musichelp untuk melihat semua commands" });
+        .setFooter({ text: "Use r!musichelp untuk melihat semua commands" });
 }
 
 // Embed untuk Added to Queue
@@ -360,22 +397,22 @@ function createQueueEmbed(queue, page = 0) {
 async function playSong(guildId, song) {
     const queue = getQueue(guildId);
     runQueueResourceCleanup(queue);
+    clearQueueIdleTimer(queue);
     
     if (!song) {
+        queue.playing = false;
         if (isStayActive(guildId)) {
             queues.delete(guildId);
             resumeStayAfterMusic(guildId);
             return;
         }
-        if (queue.connection) {
-            queue.connection.destroy();
-        }
-        queues.delete(guildId);
+        // Keep the bot in voice briefly (60s) so users can queue another track without
+        // immediately getting kicked out if a song finishes or fails to resolve.
+        scheduleIdleDisconnect(guildId, queue);
         return;
     }
     
     try {
-        // Validasi URL
         if (!song.url && !song.searchQuery) {
             console.error("Song URL is missing:", song.title);
             if (queue.textChannel) {
@@ -383,33 +420,37 @@ async function playSong(guildId, song) {
             }
             queue.songs.shift();
             if (queue.songs.length > 0) {
-                playSong(guildId, queue.songs[0]);
+                await playSong(guildId, queue.songs[0]);
             } else {
                 queue.playing = false;
-                playSong(guildId, null);
+                await playSong(guildId, null);
             }
             return;
         }
 
         console.log(`▶️ Playing: ${song.title} | URL: ${song.url} | Source: ${song.source}`);
+        queue.playing = true;
 
         const resolved = await resolvePlayableResource(song);
         if (!resolved || !resolved.resource) {
-            console.error("Failed to get audio stream from all cookie-free sources:", song.title);
+            console.error("Failed to get verified audio stream from all cookie-free sources:", song.title);
             if (queue.textChannel) {
-                await queue.textChannel.send(`⚠️ Tidak bisa memutar "${song.title}" dari YouTube, SoundCloud, maupun Audius. Melanjutkan ke lagu berikutnya...`).catch(() => {});
+                await queue.textChannel.send(`⚠️ Gagal memuat audio untuk **"${song.title}"** dari YouTube, SoundCloud, maupun Audius. Coba judul lain atau link SoundCloud langsung.`).catch(() => {});
             }
 
             queue.songs.shift();
             if (queue.songs.length > 0) {
-                playSong(guildId, queue.songs[0]);
+                await playSong(guildId, queue.songs[0]);
             } else {
                 queue.playing = false;
-                if (queue.textChannel) {
-                    await queue.textChannel.send("✅ Queue habis!").catch(() => {});
-                }
-                playSong(guildId, null);
+                await playSong(guildId, null);
             }
+            return;
+        }
+
+        // Guard against stop/leave happening while resolvePlayableResource was running.
+        if (queues.get(guildId) !== queue || !queue.player) {
+            resolved.cleanup?.();
             return;
         }
 
@@ -436,10 +477,10 @@ async function playSong(guildId, song) {
         }
         queue.songs.shift();
         if (queue.songs.length > 0) {
-            playSong(guildId, queue.songs[0]);
+            await playSong(guildId, queue.songs[0]);
         } else {
             queue.playing = false;
-            playSong(guildId, null);
+            await playSong(guildId, null);
         }
     }
 }
@@ -449,8 +490,8 @@ async function searchAndPlay(message, query) {
     const queue = getQueue(message.guild.id);
     const voiceChannel = message.member.voice.channel;
     
-    // ===== SET TEXT CHANNEL EARLY (BEFORE ANY OPERATIONS) =====
     queue.textChannel = message.channel;
+    clearQueueIdleTimer(queue);
     
     if (!voiceChannel) {
         return message.reply("❌ Kamu harus join voice channel dulu!");
@@ -458,10 +499,10 @@ async function searchAndPlay(message, query) {
 
     const stayTarget = getStayTarget(message.guild.id);
     if (stayTarget && stayTarget.channelId !== voiceChannel.id) {
-        return message.reply(`❌ Bot sedang aktif **Stay 24/7** di <#${stayTarget.channelId}>. Masuk ke channel tersebut untuk memutar musik, atau ketik \`!stay off\` terlebih dahulu.`);
+        return message.reply(`❌ Bot sedang aktif **Stay 24/7** di <#${stayTarget.channelId}>. Masuk ke channel tersebut untuk memutar musik, atau ketik \`r!stay off\` terlebih dahulu.`);
     }
     
-    const permissions = voiceChannel.permissionsFor(message.client.user);
+    const permissions = voiceChannel.permissionsFor(message.guild.me || message.client.user);
     if (!permissions.has("CONNECT") || !permissions.has("SPEAK")) {
         return message.reply("❌ Bot tidak punya permission untuk join dan berbicara di voice channel!");
     }
@@ -539,7 +580,7 @@ async function searchAndPlay(message, query) {
                 if (!queue.playing && queue.songs.length > 0) {
                     try {
                         await setupConnection(message, voiceChannel);
-                        playSong(message.guild.id, queue.songs[0]);
+                        await playSong(message.guild.id, queue.songs[0]);
                     } catch (err) {
                         console.error("Playlist connection error:", err.message);
                         await message.channel.send(`❌ Gagal connect ke voice: ${err.message}`).catch(() => {});
@@ -562,7 +603,7 @@ async function searchAndPlay(message, query) {
                 if (!queue.playing && queue.songs.length > 0) {
                     try {
                         await setupConnection(message, voiceChannel);
-                        playSong(message.guild.id, queue.songs[0]);
+                        await playSong(message.guild.id, queue.songs[0]);
                     } catch (err) {
                         console.error("Playlist connection error:", err.message);
                         await message.channel.send(`❌ Gagal connect ke voice: ${err.message}`).catch(() => {});
@@ -640,7 +681,7 @@ async function searchAndPlay(message, query) {
             if (!queue.playing) {
                 try {
                     await setupConnection(message, voiceChannel);
-                    playSong(message.guild.id, queue.songs[0]);
+                    await playSong(message.guild.id, queue.songs[0]);
                 } catch (err) {
                     console.error("Playlist connection error:", err.message);
                     await message.channel.send(`❌ Gagal connect ke voice: ${err.message}`).catch(() => {});
@@ -673,11 +714,12 @@ async function searchAndPlay(message, query) {
                 console.log(`✅ About to setup connection for guild: ${message.guild.id}`);
                 await setupConnection(message, voiceChannel);
                 console.log(`✅ Connection setup successful, playing song...`);
+                await loadingMsg.edit(`⏳ Memuat audio **${songInfo.title}**...`).catch(() => {});
+                await playSong(message.guild.id, queue.songs[0]);
                 await loadingMsg.delete().catch(() => {});
-                playSong(message.guild.id, queue.songs[0]);
             } catch (connectionError) {
                 console.error("Connection error:", connectionError.message);
-                queue.songs.shift(); // Remove lagu yang tidak bisa diplay
+                queue.songs.shift();
                 const errorMsg = connectionError.message.includes('abort') 
                     ? "❌ Koneksi ke Discord voice server failed! Coba lagi atau hubungi support Discord."
                     : `❌ Gagal connect ke voice channel: ${connectionError.message}`;
@@ -703,6 +745,7 @@ async function searchAndPlay(message, query) {
 async function setupConnection(message, voiceChannel) {
     const guildId = message.guild.id;
     const queue = getQueue(guildId);
+    clearQueueIdleTimer(queue);
     
     try {
         console.log(`🎤 Attempting to connect to voice channel: ${voiceChannel.name}`);
@@ -728,7 +771,6 @@ async function setupConnection(message, voiceChannel) {
                 selfDeaf: true
             });
         
-        // Wait for connection to be ready dengan timeout
         if (!reuseExisting) {
             try {
                 await entersState(connection, VoiceConnectionStatus.Ready, 30000);
@@ -741,7 +783,6 @@ async function setupConnection(message, voiceChannel) {
                     connection.destroy();
                 }
                 
-                // Send error message safely
                 if (queue.textChannel) {
                     await queue.textChannel.send("❌ Gagal connect ke voice channel! Error: " + error.message).catch(() => {});
                 }
@@ -751,7 +792,7 @@ async function setupConnection(message, voiceChannel) {
         
         const player = createAudioPlayer({
             behaviors: {
-                noSubscriber: 'pause'
+                noSubscriber: NoSubscriberBehavior.Play
             }
         });
         
@@ -794,6 +835,7 @@ async function setupConnection(message, voiceChannel) {
                     ]);
                 } catch (error) {
                     console.error('Reconnection failed:', error.message);
+                    clearQueueIdleTimer(currentQueue);
                     runQueueResourceCleanup(currentQueue);
                     queues.delete(guildId);
                     if (isStayActive(guildId)) {
@@ -809,7 +851,9 @@ async function setupConnection(message, voiceChannel) {
 
             connection.on(VoiceConnectionStatus.Destroyed, () => {
                 console.log('🔴 Voice connection destroyed');
-                runQueueResourceCleanup(queues.get(guildId));
+                const currentQueue = queues.get(guildId);
+                clearQueueIdleTimer(currentQueue);
+                runQueueResourceCleanup(currentQueue);
                 queues.delete(guildId);
             });
         }
@@ -818,7 +862,6 @@ async function setupConnection(message, voiceChannel) {
         
         queue.connection = connection;
         queue.player = player;
-        // textChannel already set in searchAndPlay
         
     } catch (error) {
         console.error("setupConnection error:", error.message);
@@ -826,60 +869,59 @@ async function setupConnection(message, voiceChannel) {
     }
 }
 
-// Help embed - MULTI-SOURCE COOKIE-FREE
+// Help embed - MULTI-SOURCE COOKIE-FREE (Prefix r! / R!)
 function createMusicHelpEmbed() {
     return new Discord.MessageEmbed()
         .setColor("#9b59b6")
         .setTitle("🎵 Music Bot Commands")
-        .setDescription("Daftar perintah music bot — 100% tanpa cookies/akun pribadi (YouTube, SoundCloud, Audius, Spotify link)!")
+        .setDescription("Daftar perintah music bot (prefix `r!` atau `R!`) — 100% tanpa cookies/akun pribadi!")
         .addFields(
             { 
                 name: "▶️ Play", 
-                value: "`!play <judul/url>` - Cari lagu langsung atau putar link YouTube / SoundCloud / Spotify / audio langsung\n`!p <judul/url>` - Shortcut\n\n**Auto-Fallback Bebas Cookies:**\n• Cari judul: YouTube anonim dulu, otomatis fallback ke SoundCloud & Audius jika server diblokir." 
+                value: "`r!play <judul/url>` - Cari lagu langsung atau putar link YouTube / SoundCloud / Spotify / audio langsung\n`r!p <judul/url>` - Shortcut\n\n**Auto-Fallback Bebas Cookies:**\n• Cari judul: YouTube anonim dulu, otomatis fallback ke SoundCloud & Audius jika server diblokir." 
             },
             { 
                 name: "⏸️ Pause & Resume", 
-                value: "`!pause` - Pause musik\n`!resume` - Lanjutkan musik" 
+                value: "`r!pause` - Pause musik\n`r!resume` - Lanjutkan musik" 
             },
             { 
                 name: "⏭️ Skip & Stop", 
-                value: "`!skip` / `!s` - Skip lagu saat ini\n`!stop` - Stop dan hapus queue" 
+                value: "`r!skip` / `r!s` - Skip lagu saat ini\n`r!stop` - Stop dan hapus queue" 
             },
             { 
                 name: "📋 Queue", 
-                value: "`!queue` / `!q` - Lihat daftar antrian\n`!nowplaying` / `!np` - Lagu yang sedang diputar" 
+                value: "`r!queue` / `r!q` - Lihat daftar antrian\n`r!nowplaying` / `r!np` - Lagu yang sedang diputar" 
             },
             { 
                 name: "🔁 Loop", 
-                value: "`!loop` - Loop lagu saat ini\n`!loopqueue` / `!lq` - Loop seluruh queue" 
+                value: "`r!loop` - Loop lagu saat ini\n`r!loopqueue` / `r!lq` - Loop seluruh queue" 
             },
             { 
                 name: "🔀 Other", 
-                value: "`!shuffle` - Acak urutan queue\n`!remove <nomor>` - Hapus lagu dari queue\n`!clear` - Hapus semua queue\n`!stay` / `stay` - Stay di voice 24/7 selamanya\n`!stay status` - Cek status stay 24/7\n`!stay off` / `!unstay` - Matikan stay & keluar\n`!leave` / `!dc` - Bot keluar dari voice" 
+                value: "`r!shuffle` - Acak urutan queue\n`r!remove <nomor>` - Hapus lagu dari queue\n`r!clear` - Hapus semua queue\n`r!stay` - Stay di voice 24/7 selamanya\n`r!stay status` - Cek status stay 24/7\n`r!stay off` / `r!unstay` - Matikan stay & keluar\n`r!leave` / `r!dc` - Bot keluar dari voice" 
             }
         )
-        .setFooter({ text: "🎧 Cookie-Free Music | YouTube, SoundCloud, Audius & Spotify" });
+        .setFooter({ text: "🎧 Prefix: r! atau R! | Cookie-Free YouTube, SoundCloud, Audius & Spotify" });
 }
 
-// Handle all music commands
+// Handle all music commands (Prefix r! or R! ONLY)
 async function handlePlayMusicCommand(message) {
-    const rawTrimmed = message.content.trim();
-    const content = rawTrimmed.toLowerCase();
-    const args = content.split(/\s+/);
-    const command = args[0];
-    const query = rawTrimmed.slice(command.length).trim();
+    const parsed = parsePrefixedCommand(message.content);
+    if (!parsed) return false;
+
+    const { command, args, rest: query } = parsed;
     
     // Play command
-    if (["!play", "!p"].includes(command)) {
+    if (["play", "p"].includes(command)) {
         if (!query) {
-            return message.reply("❌ Masukkan judul lagu atau URL (YouTube / SoundCloud / Spotify)!\nContoh: `!play never gonna give you up`");
+            return message.reply("❌ Masukkan judul lagu atau URL (YouTube / SoundCloud / Spotify)!\nContoh: `r!play never gonna give you up`");
         }
         await searchAndPlay(message, query);
         return true;
     }
     
     // Pause
-    if (command === "!pause") {
+    if (command === "pause") {
         const queue = getQueue(message.guild.id);
         if (!queue.player || !queue.playing) {
             return message.reply("❌ Tidak ada musik yang sedang diputar!");
@@ -890,7 +932,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Resume
-    if (command === "!resume") {
+    if (command === "resume") {
         const queue = getQueue(message.guild.id);
         if (!queue.player) {
             return message.reply("❌ Tidak ada musik yang sedang diputar!");
@@ -901,12 +943,13 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Skip
-    if (["!skip", "!s"].includes(command)) {
+    if (["skip", "s"].includes(command)) {
         const queue = getQueue(message.guild.id);
         if (!queue.songs.length) {
             return message.reply("❌ Tidak ada lagu untuk di-skip!");
         }
         const skipped = queue.songs[0];
+        clearQueueIdleTimer(queue);
         runQueueResourceCleanup(queue);
         queue.player?.stop();
         message.reply(`⏭️ Skipped: **${skipped.title}**`);
@@ -914,10 +957,12 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Stop
-    if (command === "!stop") {
+    if (command === "stop") {
         const queue = getQueue(message.guild.id);
         if (queue.connection) {
             queue.songs = [];
+            queue.playing = false;
+            clearQueueIdleTimer(queue);
             runQueueResourceCleanup(queue);
             queue.player?.stop();
             if (isStayActive(message.guild.id)) {
@@ -936,17 +981,17 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Queue
-    if (["!queue", "!q"].includes(command)) {
+    if (["queue", "q"].includes(command)) {
         const queue = getQueue(message.guild.id);
         if (!queue.songs.length) {
-            return message.reply("📋 Queue kosong! Gunakan `!play` untuk menambah lagu.");
+            return message.reply("📋 Queue kosong! Gunakan `r!play` untuk menambah lagu.");
         }
         message.reply({ embeds: [createQueueEmbed(queue)] });
         return true;
     }
     
     // Now Playing
-    if (["!nowplaying", "!np"].includes(command)) {
+    if (["nowplaying", "np"].includes(command)) {
         const queue = getQueue(message.guild.id);
         if (!queue.songs.length || !queue.playing) {
             return message.reply("❌ Tidak ada musik yang sedang diputar!");
@@ -956,7 +1001,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Loop song
-    if (command === "!loop") {
+    if (command === "loop") {
         const queue = getQueue(message.guild.id);
         queue.loop = !queue.loop;
         if (queue.loop) queue.loopQueue = false;
@@ -965,7 +1010,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Loop queue
-    if (["!loopqueue", "!lq"].includes(command)) {
+    if (["loopqueue", "lq"].includes(command)) {
         const queue = getQueue(message.guild.id);
         queue.loopQueue = !queue.loopQueue;
         if (queue.loopQueue) queue.loop = false;
@@ -974,7 +1019,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Shuffle
-    if (command === "!shuffle") {
+    if (command === "shuffle") {
         const queue = getQueue(message.guild.id);
         if (queue.songs.length < 3) {
             return message.reply("❌ Butuh minimal 3 lagu untuk shuffle!");
@@ -990,11 +1035,11 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Remove
-    if (command === "!remove") {
+    if (command === "remove") {
         const queue = getQueue(message.guild.id);
-        const index = parseInt(args[1]);
+        const index = parseInt(args[0]);
         if (isNaN(index) || index < 1 || index >= queue.songs.length) {
-            return message.reply("❌ Masukkan nomor lagu yang valid! Gunakan `!queue` untuk melihat daftar.");
+            return message.reply("❌ Masukkan nomor lagu yang valid! Gunakan `r!queue` untuk melihat daftar.");
         }
         const removed = queue.songs.splice(index, 1)[0];
         message.reply(`🗑️ Removed: **${removed.title}**`);
@@ -1002,7 +1047,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Clear queue
-    if (command === "!clear") {
+    if (command === "clear") {
         const queue = getQueue(message.guild.id);
         if (queue.songs.length <= 1) {
             return message.reply("❌ Queue sudah kosong!");
@@ -1014,9 +1059,10 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Leave
-    if (["!leave", "!dc", "!disconnect"].includes(command)) {
+    if (["leave", "dc", "disconnect"].includes(command)) {
         const queue = getQueue(message.guild.id);
         const connection = queue.connection || getVoiceConnection(message.guild.id);
+        clearQueueIdleTimer(queue);
         runQueueResourceCleanup(queue);
         const wasStaying = stopStay(message.guild.id, { persist: true });
         if (connection) {
@@ -1035,7 +1081,7 @@ async function handlePlayMusicCommand(message) {
     }
     
     // Music help
-    if (command === "!musichelp" || (command === "!help" && args[1] === "music")) {
+    if (command === "musichelp" || (command === "help" && args[0] === "music")) {
         message.reply({ embeds: [createMusicHelpEmbed()] });
         return true;
     }
@@ -1050,6 +1096,7 @@ function cleanupMusicCache(options = {}) {
     for (const [guildId, queue] of queues.entries()) {
         const isIdleEmpty = !queue.playing && queue.songs.length === 0 && !queue.connection;
         if (isIdleEmpty) {
+            clearQueueIdleTimer(queue);
             runQueueResourceCleanup(queue);
             queues.delete(guildId);
             clearedQueues += 1;

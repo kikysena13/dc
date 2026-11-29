@@ -163,7 +163,10 @@ async function run() {
     assert.strictEqual(await handleJagaCommand(unrelatedMessage), false);
     assert.deepStrictEqual(unrelatedMessage.replies, []);
 
-    const noVoiceMessage = createMessage("!jaga", null);
+    const oldPrefixMessage = createMessage("!jaga", channel);
+    assert.strictEqual(await handleJagaCommand(oldPrefixMessage), false, "old ! prefix must not trigger");
+
+    const noVoiceMessage = createMessage("r!jaga", null);
     assert.strictEqual(await handleJagaCommand(noVoiceMessage), true);
     assert.match(noVoiceMessage.replies[0], /harus masuk ke voice channel/);
 
@@ -173,13 +176,13 @@ async function run() {
             return { has: permission => permission === "CONNECT" };
         }
     };
-    const noSpeakMessage = createMessage("!jaga", noSpeakChannel);
+    const noSpeakMessage = createMessage("R!jaga", noSpeakChannel);
     assert.strictEqual(await handleJagaCommand(noSpeakMessage), true);
     assert.match(noSpeakMessage.replies[0], /izin untuk mengirim audio/);
 
     currentConnection = null;
     joinOptions = null;
-    const joinMessage = createMessage("!jaga", channel);
+    const joinMessage = createMessage("r!jaga", channel);
     assert.strictEqual(await handleJagaCommand(joinMessage), true);
     assert.deepStrictEqual(joinOptions, {
         channelId: "voice-1",
@@ -192,7 +195,7 @@ async function run() {
     assert.match(joinMessage.replies[0], /akan tetap di sana/);
 
     currentConnection = connection;
-    const alreadyJoinedMessage = createMessage("!jaga", channel);
+    const alreadyJoinedMessage = createMessage("R!jaga", channel);
     assert.strictEqual(await handleJagaCommand(alreadyJoinedMessage), true);
     assert.match(alreadyJoinedMessage.replies[0], /sudah berada di voice channel/);
 
@@ -207,15 +210,15 @@ async function run() {
     await new Promise(resolve => setTimeout(resolve, 3100));
     assert.strictEqual(joinCount, 2, "the bot should reconnect after leaving its protected voice channel");
 
-    const leaveMessage = createMessage("!leave", channel);
+    const leaveMessage = createMessage("r!leave", channel);
     assert.strictEqual(await handlePlayMusicCommand(leaveMessage), true);
-    assert.strictEqual(destroyCount, 2, "!leave should disconnect an idle !jaga connection");
-    assert.strictEqual(createdPlayers[0].stopped, true, "!leave should stop silent keepalive audio");
+    assert.strictEqual(destroyCount, 2, "r!leave should disconnect an idle r!jaga connection");
+    assert.strictEqual(createdPlayers[0].stopped, true, "r!leave should stop silent keepalive audio");
     assert.match(leaveMessage.replies[0], /Bot keluar dari voice channel/);
 
     currentConnection = connection;
     connection.state.status = "ready";
-    const healthyMessage = createMessage("!jaga", channel);
+    const healthyMessage = createMessage("r!jaga", channel);
     await handleJagaCommand(healthyMessage);
     const joinsBeforeMemberLeaves = joinCount;
     const memberLeftVoice = {
@@ -234,7 +237,7 @@ async function run() {
         "a healthy voice connection must not be reset just because the bot voice state is uncached"
     );
 
-    await handlePlayMusicCommand(createMessage("!leave", channel));
+    await handlePlayMusicCommand(createMessage("R!leave", channel));
 
     const previousJagaChannelId = process.env.JAGA_CHANNEL_ID;
     const previousJagaGuildId = process.env.JAGA_GUILD_ID;
@@ -251,7 +254,7 @@ async function run() {
         assert.strictEqual(joinCount, 3, "configured voice targets should be restored after bot startup");
         assert.strictEqual(currentConnection.joinConfig.channelId, "voice-1");
 
-        const stopConfiguredMessage = createMessage("!leave", channel);
+        const stopConfiguredMessage = createMessage("r!leave", channel);
         assert.strictEqual(await handlePlayMusicCommand(stopConfiguredMessage), true);
         assert.strictEqual(destroyCount, 4);
     } finally {

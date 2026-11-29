@@ -20,7 +20,8 @@ function writeBans(bans, filePath = DATA_FILE) {
 }
 
 async function handleVoiceBanCommand(message, filePath = DATA_FILE) {
-    const commandMatch = message.content.match(/^!(ban|unban)(?=\s|<@|$)/i);
+    const trimmed = String(message.content || "").trim();
+    const commandMatch = trimmed.match(/^r!(ban|unban)(?=\s|<@|$)/i);
     if (!commandMatch) return false;
 
     if (!message.guild || !message.member) {
@@ -33,9 +34,9 @@ async function handleVoiceBanCommand(message, filePath = DATA_FILE) {
         return true;
     }
 
-    const targetMatch = message.content.slice(commandMatch[0].length).match(/<@!?(\d+)>/);
+    const targetMatch = trimmed.slice(commandMatch[0].length).match(/<@!?(\d+)>/);
     if (!targetMatch) {
-        const usage = commandMatch[1].toLowerCase() === "ban" ? "!ban @member" : "!unban @member";
+        const usage = commandMatch[1].toLowerCase() === "ban" ? "r!ban @member" : "r!unban @member";
         await message.reply(`Gunakan: \`${usage}\``);
         return true;
     }

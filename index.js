@@ -741,7 +741,7 @@ client.on('messageCreate', async (message) => {
         recordChatMessage(message.author, message.channel?.name);
     }
 
-    if (/^!ai(?:\s|$)/i.test(message.content.trim())) {
+    if (/^r!ai(?:\s|$)/i.test(message.content.trim())) {
         const args = message.content.trim().split(/\s+/).slice(1);
         if (await handleAIChatCommand(message, args)) return;
     }
@@ -749,6 +749,9 @@ client.on('messageCreate', async (message) => {
     // Balas pesan AI untuk melanjutkan percakapan dengan konteks sebelumnya.
     if (await handleAIChatReply(message)) return;
     if (await handleAIMention(message, client.user)) return;
+
+    // Semua command teks bot ini hanya menerima prefix r! atau R!.
+    if (!/^r!/i.test(message.content.trim())) return;
 
     if (await handleStudyScheduleCommand(message)) return;
     if (await handleHelpCommand(message)) return;
@@ -767,16 +770,18 @@ client.on('messageCreate', async (message) => {
     if (await handleWhellLeviCommand(message)) return;
     if (await handleInputCommand(message)) return;
 
-    if (message.content.toLowerCase() === "test") {
+    const normalizedContent = message.content.toLowerCase().trim();
+    if (normalizedContent === "r!test") {
         message.reply("Test successful!").catch(err => console.error(err));
+        return;
     }
 
-    if (["input", "!input", "format", "!format"].includes(message.content.toLowerCase().trim())) {
+    if (["r!input", "r!format"].includes(normalizedContent)) {
         message.reply({ embeds: [createInputExampleEmbed()] }).catch(err => console.error(err));
         return;
     }
 
-    if (["list", "!list"].includes(message.content.toLowerCase().trim())) {
+    if (normalizedContent === "r!list") {
         try {
             const members = MANUAL_MEMBERS
                 .filter(member => member && typeof member.name === "string" && member.name.trim() !== "")

@@ -2,7 +2,7 @@ const Discord = require("discord.js");
 
 async function handleMusicCommand(message) {
     const normalized = message.content.toLowerCase().trim();
-    if (!["music", "!music"].includes(normalized)) {
+    if (normalized !== "r!music") {
         return false;
     }
 

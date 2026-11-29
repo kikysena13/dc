@@ -51,7 +51,7 @@ function createCodeEmbed(codes, length, charSet) {
             { name: "🔤 Tipe", value: charSet, inline: true },
             { name: "📊 Jumlah", value: `${codes.length} kode`, inline: true }
         )
-        .setFooter({ text: "Gunakan !randomcode help untuk melihat opsi lainnya" })
+        .setFooter({ text: "Gunakan r!randomcode help untuk melihat opsi lainnya" })
         .setTimestamp();
 }
 
@@ -63,14 +63,14 @@ function createHelpEmbed() {
         .addFields(
             { 
                 name: "🎯 Penggunaan Dasar", 
-                value: "`!randomcode` - Generate 1 kode (8 karakter)\n`!code` - Alias singkat" 
+                value: "`r!randomcode` - Generate 1 kode (8 karakter)\n`r!code` - Alias singkat" 
             },
             { 
                 name: "⚙️ Opsi", 
                 value: [
-                    "`!randomcode [panjang]` - Atur panjang kode (1-50)",
-                    "`!randomcode [panjang] [jumlah]` - Generate multiple kode (max 10)",
-                    "`!randomcode [panjang] [jumlah] [tipe]` - Pilih tipe karakter"
+                    "`r!randomcode [panjang]` - Atur panjang kode (1-50)",
+                    "`r!randomcode [panjang] [jumlah]` - Generate multiple kode (max 10)",
+                    "`r!randomcode [panjang] [jumlah] [tipe]` - Pilih tipe karakter"
                 ].join("\n")
             },
             { 
@@ -86,14 +86,14 @@ function createHelpEmbed() {
             { 
                 name: "📝 Contoh", 
                 value: [
-                    "`!randomcode` → `X7kM2pLq`",
-                    "`!randomcode 12` → `Ab3Cd5Ef6Gh7`",
-                    "`!randomcode 6 5` → 5 kode, masing-masing 6 karakter",
-                    "`!randomcode 8 3 hex` → 3 kode HEX"
+                    "`r!randomcode` → `X7kM2pLq`",
+                    "`r!randomcode 12` → `Ab3Cd5Ef6Gh7`",
+                    "`r!randomcode 6 5` → 5 kode, masing-masing 6 karakter",
+                    "`r!randomcode 8 3 hex` → 3 kode HEX"
                 ].join("\n")
             }
         )
-        .setFooter({ text: "Alias: !randomcode, !code, !gencode, !buatcode" });
+        .setFooter({ text: "Alias: r!randomcode, r!code, r!gencode, r!buatcode" });
 }
 
 async function handleRandomCodeCommand(message) {
@@ -101,7 +101,7 @@ async function handleRandomCodeCommand(message) {
     const args = content.split(/\s+/);
     const command = args[0];
     
-    const validCommands = ["!randomcode", "!code", "!gencode", "!buatcode", "randomcode", "code", "gencode", "buatcode"];
+    const validCommands = ["r!randomcode", "r!code", "r!gencode", "r!buatcode"];
     
     if (!validCommands.includes(command)) {
         return false;

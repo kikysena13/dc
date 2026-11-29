@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const { Readable, PassThrough } = require("stream");
 const voice = require("@discordjs/voice");
 
 const { createAudioResource, StreamType } = voice;
@@ -10,7 +11,9 @@ const YOUTUBE_INNERTUBE_CLIENT_VERSION = "2.20250101.00.00";
 const YOUTUBE_STREAM_CLIENTS = ["TV", "ANDROID_VR", "IOS", "WEB_EMBEDDED", "WEB"];
 const SOUNDCLOUD_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 7_000;
-const HTTP_TIMEOUT_MS = 10_000;
+const HTTP_TIMEOUT_MS = 12_000;
+const FIRST_AUDIO_BYTE_TIMEOUT_MS = 12_000;
+const MIN_VERIFIED_AUDIO_BYTES = 256;
 
 let cachedSoundCloudClientId = null;
 let cachedSoundCloudClientIdAt = 0;
@@ -84,8 +87,23 @@ function isDirectAudioUrl(input) {
     return /^https?:\/\/.+\.(?:mp3|ogg|opus|wav|flac|m4a|aac|webm)(?:[?#].*)?$/i.test(String(input || "").trim());
 }
 
+function isHlsUrl(url) {
+    return /\.m3u8(?:$|\?)/i.test(String(url || ""));
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS, fetchImpl = fetch) {
     const controller = new AbortController();
+    const externalSignal = options.signal;
+    const onExternalAbort = () => controller.abort();
+
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            controller.abort();
+        } else {
+            externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+    }
+
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const headers = {
@@ -95,6 +113,9 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS, 
         return await fetchImpl(url, { ...options, headers, signal: controller.signal });
     } finally {
         clearTimeout(timer);
+        if (externalSignal) {
+            externalSignal.removeEventListener("abort", onExternalAbort);
+        }
     }
 }
 
@@ -136,93 +157,392 @@ function getFfmpegBinary() {
     return "ffmpeg";
 }
 
-function createFfmpegAudioResource(streamUrl, options = {}) {
-    const ffmpegPath = options.ffmpegPath || getFfmpegBinary();
-    const spawnImpl = options.spawnImpl || spawn;
-    const headers = options.headers || {};
+function parseHlsPlaylist(m3u8Text, baseUrl) {
+    const lines = String(m3u8Text || "")
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+
+    let hasEncryption = false;
+    let initMapUrl = null;
+    const variantUrls = [];
+    const segmentUrls = [];
+    let expectVariantUri = false;
+
+    for (const line of lines) {
+        if (line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE/i.test(line)) {
+            hasEncryption = true;
+        }
+        if (line.startsWith("#EXT-X-MAP:")) {
+            const uriMatch = line.match(/URI="([^"]+)"/i);
+            if (uriMatch) {
+                initMapUrl = new URL(uriMatch[1], baseUrl).toString();
+            }
+        }
+        if (line.startsWith("#EXT-X-STREAM-INF:")) {
+            expectVariantUri = true;
+            continue;
+        }
+        if (line.startsWith("#")) continue;
+
+        const resolved = new URL(line, baseUrl).toString();
+        if (expectVariantUri) {
+            variantUrls.push(resolved);
+            expectVariantUri = false;
+        } else {
+            segmentUrls.push(resolved);
+        }
+    }
+
+    return { hasEncryption, initMapUrl, variantUrls, segmentUrls };
+}
+
+async function createHlsInputStream(playlistUrl, options = {}) {
+    const { fetchImpl = fetch, abortSignal = null, depth = 0 } = options;
+    if (depth > 2) {
+        throw new Error("HLS master playlist recursion limit exceeded");
+    }
+
+    const playlistRes = await fetchWithTimeout(playlistUrl, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
+    if (!playlistRes.ok) {
+        throw new Error(`HLS playlist HTTP ${playlistRes.status}`);
+    }
+    const m3u8Text = await playlistRes.text();
+    const parsed = parseHlsPlaylist(m3u8Text, playlistUrl);
+
+    if (parsed.hasEncryption) {
+        throw new Error("Encrypted HLS stream is not supported without DRM key");
+    }
+    if (parsed.segmentUrls.length === 0 && parsed.variantUrls.length > 0) {
+        return createHlsInputStream(parsed.variantUrls[0], { fetchImpl, abortSignal, depth: depth + 1 });
+    }
+    if (parsed.segmentUrls.length === 0) {
+        throw new Error("HLS playlist contains no playable audio segments");
+    }
+
+    const queue = [];
+    if (parsed.initMapUrl) queue.push(parsed.initMapUrl);
+    queue.push(...parsed.segmentUrls);
+
+    // Fetch first chunk (init.mp4 or first segment) eagerly to fail fast if CDN rejects us.
+    const firstUrl = queue.shift();
+    const firstRes = await fetchWithTimeout(firstUrl, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
+    if (!firstRes.ok) {
+        throw new Error(`HLS first segment HTTP ${firstRes.status}`);
+    }
+    const firstBuf = Buffer.from(await firstRes.arrayBuffer());
+    if (firstBuf.length === 0) {
+        throw new Error("HLS first segment returned 0 bytes");
+    }
+
+    const output = new PassThrough({ highWaterMark: 1024 * 256 });
+    output.write(firstBuf);
+
+    // Stream remaining segments sequentially with backpressure into PassThrough -> ffmpeg stdin.
+    (async () => {
+        try {
+            for (const segmentUrl of queue) {
+                if (abortSignal?.aborted || output.destroyed) break;
+
+                let segmentBuffer = null;
+                for (let retry = 0; retry < 2; retry++) {
+                    if (abortSignal?.aborted || output.destroyed) break;
+                    try {
+                        const segRes = await fetchWithTimeout(segmentUrl, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
+                        if (!segRes.ok) {
+                            throw new Error(`Segment HTTP ${segRes.status}`);
+                        }
+                        segmentBuffer = Buffer.from(await segRes.arrayBuffer());
+                        break;
+                    } catch (segErr) {
+                        if (retry === 1) throw segErr;
+                    }
+                }
+
+                if (!segmentBuffer || abortSignal?.aborted || output.destroyed) break;
+
+                if (!output.write(segmentBuffer)) {
+                    await new Promise(resolve => {
+                        const onDone = () => {
+                            output.off("drain", onDone);
+                            output.off("close", onDone);
+                            output.off("error", onDone);
+                            resolve();
+                        };
+                        output.once("drain", onDone);
+                        output.once("close", onDone);
+                        output.once("error", onDone);
+                    });
+                }
+            }
+            if (!output.destroyed) output.end();
+        } catch (err) {
+            if (!abortSignal?.aborted && !output.destroyed) {
+                console.warn("[Music] HLS segment streaming ended early:", err.message || err);
+                output.end();
+            }
+        }
+    })();
+
+    return output;
+}
+
+async function createHttpInputStream(mediaUrl, options = {}) {
+    const { fetchImpl = fetch, abortSignal = null, headers = {} } = options;
+    const response = await fetchWithTimeout(
+        mediaUrl,
+        { method: "GET", headers, redirect: "follow", signal: abortSignal },
+        HTTP_TIMEOUT_MS,
+        fetchImpl
+    );
+
+    if (!response.ok && response.status !== 206) {
+        throw new Error(`Audio stream HTTP ${response.status}`);
+    }
+
+    if (response.body && typeof Readable.fromWeb === "function") {
+        try {
+            return Readable.fromWeb(response.body);
+        } catch (err) {
+            // Fall through for mocked/non-WHATWG test streams.
+        }
+    }
+
+    if (response.body && typeof response.body.pipe === "function") {
+        return response.body;
+    }
+
+    if (typeof response.arrayBuffer === "function") {
+        return Readable.from(Buffer.from(await response.arrayBuffer()));
+    }
+
+    throw new Error("Audio response body is not readable");
+}
+
+async function spawnVerifiedFfmpegPipe(inputStream, options = {}) {
+    const {
+        ffmpegPath = getFfmpegBinary(),
+        spawnImpl = spawn,
+        outputMode = "ogg_opus",
+        abortController = new AbortController(),
+        firstByteTimeoutMs = FIRST_AUDIO_BYTE_TIMEOUT_MS
+    } = options;
+
+    const codecArgs = outputMode === "ogg_opus"
+        ? ["-vn", "-c:a", "libopus", "-ar", "48000", "-ac", "2", "-b:a", "128k", "-f", "ogg", "pipe:1"]
+        : ["-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"];
 
     const args = [
         "-nostdin",
-        "-reconnect", "1",
-        "-reconnect_streamed", "1",
-        "-reconnect_delay_max", "5",
-        "-loglevel", "error"
+        "-loglevel", "error",
+        "-i", "pipe:0",
+        ...codecArgs
     ];
 
-    const headerLines = Object.entries({
-        "User-Agent": ANONYMOUS_USER_AGENT,
-        ...headers
-    })
-        .filter(([, value]) => Boolean(value))
-        .map(([key, value]) => `${key}: ${value}`)
-        .join("\r\n");
-
-    if (headerLines) {
-        args.push("-headers", `${headerLines}\r\n`);
-    }
-
-    args.push(
-        "-i", streamUrl,
-        "-vn",
-        "-f", "s16le",
-        "-ar", "48000",
-        "-ac", "2",
-        "pipe:1"
-    );
-
     const ffmpegProcess = spawnImpl(ffmpegPath, args, {
-        stdio: ["ignore", "pipe", "pipe"]
+        stdio: ["pipe", "pipe", "pipe"]
     });
 
     let stderrBuffer = "";
     ffmpegProcess.stderr?.on("data", chunk => {
-        if (stderrBuffer.length < 1000) {
+        if (stderrBuffer.length < 1500) {
             stderrBuffer += chunk.toString("utf8");
         }
     });
-    ffmpegProcess.on("error", error => {
-        console.error("[Music] FFmpeg process error:", error.message || error);
-    });
-    ffmpegProcess.on("close", code => {
-        if (code && code !== 0 && stderrBuffer.trim()) {
-            console.warn(`[Music] FFmpeg exited with code ${code}: ${stderrBuffer.trim().slice(0, 240)}`);
-        }
-    });
+
+    const outputStream = new PassThrough({ highWaterMark: 1024 * 256 });
+    let cleanedUp = false;
 
     const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        try {
+            abortController.abort();
+        } catch (error) {
+            // Ignore abort errors.
+        }
+        try {
+            inputStream.unpipe?.(ffmpegProcess.stdin);
+            inputStream.destroy?.();
+        } catch (error) {
+            // Ignore input destroy errors.
+        }
+        try {
+            ffmpegProcess.stdin?.end();
+            ffmpegProcess.stdin?.destroy();
+        } catch (error) {
+            // Ignore stdin destroy errors.
+        }
         try {
             if (!ffmpegProcess.killed) {
                 ffmpegProcess.kill("SIGKILL");
             }
         } catch (error) {
-            // Ignore cleanup errors.
+            // Ignore process kill errors.
         }
         try {
             ffmpegProcess.stdout?.destroy();
             ffmpegProcess.stderr?.destroy();
         } catch (error) {
-            // Ignore stream destroy errors.
+            // Ignore stdio destroy errors.
         }
     };
 
-    ffmpegProcess.stdout?.once("close", cleanup);
-
-    const resource = createAudioResource(ffmpegProcess.stdout, {
-        inputType: StreamType.Raw,
-        inlineVolume: true
+    ffmpegProcess.stdin?.on("error", () => {
+        // Ignore EPIPE when ffmpeg closes early or is killed on skip/stop.
+    });
+    inputStream.on("error", error => {
+        if (!abortController.signal.aborted) {
+            console.warn("[Music] Input audio stream error:", error.message || error);
+        }
+        try {
+            ffmpegProcess.stdin?.end();
+        } catch (endErr) {
+            // Ignore.
+        }
     });
 
-    return { resource, cleanup, process: ffmpegProcess };
+    inputStream.pipe(ffmpegProcess.stdin);
+
+    // Wait for ffmpeg to actually produce real decoded audio bytes before handing to AudioPlayer!
+    await new Promise((resolve, reject) => {
+        let settled = false;
+        let receivedBytes = 0;
+
+        const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            ffmpegProcess.off("error", onProcessError);
+            ffmpegProcess.off("close", onProcessClose);
+            ffmpegProcess.stdout?.off("data", onStdoutData);
+            ffmpegProcess.stdout?.off("end", onStdoutEnd);
+            if (err) {
+                cleanup();
+                outputStream.destroy();
+                reject(err);
+            } else {
+                ffmpegProcess.stdout?.pipe(outputStream);
+                outputStream.once("close", cleanup);
+                resolve();
+            }
+        };
+
+        const timer = setTimeout(() => {
+            finish(new Error(`FFmpeg timed out waiting for audio data${stderrBuffer ? `: ${stderrBuffer.trim()}` : ""}`));
+        }, firstByteTimeoutMs);
+
+        const onProcessError = (error) => {
+            finish(new Error(`FFmpeg spawn error: ${error.message || error}`));
+        };
+
+        const onProcessClose = (code) => {
+            if (receivedBytes >= MIN_VERIFIED_AUDIO_BYTES) {
+                finish(null);
+            } else {
+                finish(new Error(`FFmpeg exited early (code=${code}, bytes=${receivedBytes})${stderrBuffer ? `: ${stderrBuffer.trim()}` : ""}`));
+            }
+        };
+
+        const onStdoutData = (chunk) => {
+            receivedBytes += chunk.length;
+            outputStream.write(chunk);
+            if (receivedBytes >= MIN_VERIFIED_AUDIO_BYTES) {
+                finish(null);
+            }
+        };
+
+        const onStdoutEnd = () => {
+            if (receivedBytes >= MIN_VERIFIED_AUDIO_BYTES) {
+                finish(null);
+            } else {
+                finish(new Error(`FFmpeg produced no audio (${receivedBytes} bytes)${stderrBuffer ? `: ${stderrBuffer.trim()}` : ""}`));
+            }
+        };
+
+        ffmpegProcess.once("error", onProcessError);
+        ffmpegProcess.once("close", onProcessClose);
+        ffmpegProcess.stdout?.on("data", onStdoutData);
+        ffmpegProcess.stdout?.once("end", onStdoutEnd);
+    });
+
+    ffmpegProcess.on("close", code => {
+        if (code && code !== 0 && !cleanedUp && stderrBuffer.trim()) {
+            console.warn(`[Music] FFmpeg closed with code ${code}: ${stderrBuffer.trim().slice(0, 240)}`);
+        }
+    });
+
+    const inputType = outputMode === "ogg_opus" && StreamType.OggOpus
+        ? StreamType.OggOpus
+        : StreamType.Raw;
+
+    const resource = createAudioResource(outputStream, {
+        inputType,
+        inlineVolume: false
+    });
+
+    return { resource, cleanup, process: ffmpegProcess, outputMode };
+}
+
+async function createFfmpegAudioResource(streamUrl, options = {}) {
+    const fetchImpl = options.fetchImpl || fetch;
+    const hls = Boolean(options.isHls) || isHlsUrl(streamUrl);
+
+    for (const outputMode of ["ogg_opus", "raw_pcm"]) {
+        const abortController = new AbortController();
+        try {
+            const inputStream = hls
+                ? await createHlsInputStream(streamUrl, { fetchImpl, abortSignal: abortController.signal })
+                : await createHttpInputStream(streamUrl, { fetchImpl, abortSignal: abortController.signal, headers: options.headers });
+
+            return await spawnVerifiedFfmpegPipe(inputStream, {
+                ffmpegPath: options.ffmpegPath,
+                spawnImpl: options.spawnImpl,
+                outputMode,
+                abortController,
+                firstByteTimeoutMs: options.firstByteTimeoutMs
+            });
+        } catch (error) {
+            abortController.abort();
+            const isMissingOpusEncoder = /unknown encoder.*libopus|encoder 'libopus' not found/i.test(error.message || "");
+            if (outputMode === "ogg_opus" && isMissingOpusEncoder) {
+                console.warn("[Music] libopus unavailable in ffmpeg, falling back to raw PCM...");
+                continue;
+            }
+            throw error;
+        }
+    }
+
+    throw new Error("Failed to create FFmpeg audio resource");
 }
 
 // ===== 1. YOUTUBE ANONYMOUS (ZERO COOKIES) =====
 
 async function loadYouTubeiModule() {
     if (!youtubeiModulePromise) {
-        youtubeiModulePromise = import("youtubei.js").catch(error => {
-            youtubeiModulePromise = null;
-            throw error;
-        });
+        youtubeiModulePromise = import("youtubei.js")
+            .then(mod => {
+                const Platform = mod.Platform || mod.default?.Platform;
+                if (Platform?.shim && !Platform.shim.__reysieEvalPatched) {
+                    Platform.shim.eval = async (data, env) => {
+                        const properties = [];
+                        if (env?.n) {
+                            properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
+                        }
+                        if (env?.sig) {
+                            properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+                        }
+                        const code = `${data.output}\nreturn { ${properties.join(", ")} }`;
+                        return new Function(code)();
+                    };
+                    Platform.shim.__reysieEvalPatched = true;
+                }
+                return mod;
+            })
+            .catch(error => {
+                youtubeiModulePromise = null;
+                throw error;
+            });
     }
     return youtubeiModulePromise;
 }
@@ -256,7 +576,6 @@ async function getAnonymousYouTubeClient(clientKey = "DEFAULT") {
 async function searchYouTubeAnonymous(query, options = {}) {
     const { limit = 5, fetchImpl = fetch } = options;
 
-    // Fast, cookie-free public InnerTube search request.
     try {
         const response = await fetchWithTimeout(
             "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
@@ -288,7 +607,6 @@ async function searchYouTubeAnonymous(query, options = {}) {
             for (const item of items) {
                 const video = item?.videoRenderer;
                 if (!video?.videoId) continue;
-                // Skip livestreams without finite length if normal tracks are available
                 const durationText = video.lengthText?.simpleText || "";
                 const durationSec = parseDurationTextToSeconds(durationText);
                 const title = video.title?.runs?.map(r => r.text).join("") || video.title?.simpleText || "Unknown Title";
@@ -319,7 +637,6 @@ async function searchYouTubeAnonymous(query, options = {}) {
         console.warn("[Music] Direct anonymous YouTube search failed:", error.message);
     }
 
-    // Secondary anonymous search via youtubei.js.
     try {
         const yt = await getAnonymousYouTubeClient("DEFAULT");
         const search = await yt.search(query, { type: "video" });
@@ -346,7 +663,6 @@ async function searchYouTubeAnonymous(query, options = {}) {
 async function getYouTubeVideoMetadata(videoId, fetchImpl = fetch) {
     const url = `https://www.youtube.com/watch?v=${videoId}`;
 
-    // Try youtubei.js first for full duration & channel info.
     try {
         const yt = await getAnonymousYouTubeClient("DEFAULT");
         const info = await yt.getBasicInfo(videoId);
@@ -368,7 +684,6 @@ async function getYouTubeVideoMetadata(videoId, fetchImpl = fetch) {
         console.warn("[Music] youtubei.js metadata lookup failed, trying oEmbed:", error.message);
     }
 
-    // Public YouTube oEmbed fallback (100% cookie-free, works even when Innertube is rate-limited).
     try {
         const response = await fetchWithTimeout(
             `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
@@ -515,11 +830,35 @@ async function getSoundCloudClientId(options = {}) {
     throw new Error("Could not discover public SoundCloud client_id");
 }
 
+function rankSoundCloudTranscodings(transcodings) {
+    const valid = (Array.isArray(transcodings) ? transcodings : [])
+        .filter(t => t?.url && !t.snipped && !/encrypted/i.test(t.format?.protocol || "") && !/encrypted/i.test(t.format?.mime_type || ""));
+
+    const score = (t) => {
+        const protocol = (t.format?.protocol || "").toLowerCase();
+        const mime = (t.format?.mime_type || "").toLowerCase();
+        const preset = (t.preset || "").toLowerCase();
+        if (protocol === "progressive") return 100;
+        if (protocol === "hls" && mime.includes("audio/mp4") && preset.includes("160")) return 85;
+        if (protocol === "hls" && mime.includes("audio/mp4")) return 80;
+        if (protocol === "hls" && mime.includes("audio/ogg")) return 75;
+        if (protocol === "hls" && mime.includes("audio/mpeg") && !mime.includes("mpegurl")) return 70;
+        if (protocol === "hls") return 50;
+        return 10;
+    };
+
+    return valid
+        .sort((a, b) => score(b) - score(a))
+        .map(t => ({
+            url: t.url,
+            protocol: (t.format?.protocol || "").toLowerCase(),
+            mimeType: t.format?.mime_type || ""
+        }));
+}
+
 function mapSoundCloudTrack(track, searchQuery = "") {
-    const transcodings = track?.media?.transcodings || [];
-    const progressive = transcodings.find(t => t?.format?.protocol === "progressive");
-    const hls = transcodings.find(t => t?.format?.protocol === "hls");
-    const preferred = progressive || hls || transcodings[0] || null;
+    const ranked = rankSoundCloudTranscodings(track?.media?.transcodings);
+    const preferred = ranked[0] || null;
     const durationSec = Math.floor(Number(track?.duration || 0) / 1000);
 
     return {
@@ -532,7 +871,8 @@ function mapSoundCloudTrack(track, searchQuery = "") {
         source: "SoundCloud",
         searchQuery: searchQuery || track.title || "",
         soundcloudTranscodingUrl: preferred?.url || null,
-        soundcloudProtocol: preferred?.format?.protocol || null
+        soundcloudProtocol: preferred?.protocol || null,
+        soundcloudTranscodings: ranked
     };
 }
 
@@ -554,19 +894,16 @@ async function searchSoundCloudAnonymous(query, options = {}) {
             const data = await response.json();
             const collection = Array.isArray(data?.collection) ? data.collection : [];
 
-            // Prefer full playable tracks (policy !== "SNIP" and duration >= 35s) over 30s Go+ previews.
             const fullTracks = collection.filter(track =>
                 track?.streamable
                 && track.policy !== "SNIP"
-                && Array.isArray(track.media?.transcodings)
-                && track.media.transcodings.length > 0
+                && rankSoundCloudTranscodings(track.media?.transcodings).length > 0
             );
             const fallbackTracks = fullTracks.length > 0
                 ? fullTracks
                 : collection.filter(track =>
                     track?.streamable
-                    && Array.isArray(track.media?.transcodings)
-                    && track.media.transcodings.length > 0
+                    && rankSoundCloudTranscodings(track.media?.transcodings).length > 0
                 );
 
             return fallbackTracks.slice(0, limit).map(track => mapSoundCloudTrack(track, query));
@@ -593,12 +930,12 @@ async function resolveSoundCloudUrl(url, fetchImpl = fetch) {
             if (!response.ok) return null;
 
             const resolved = await response.json();
-            if (resolved?.kind === "track" && resolved.media?.transcodings?.length) {
+            if (resolved?.kind === "track" && rankSoundCloudTranscodings(resolved.media?.transcodings).length > 0) {
                 return { type: "track", track: mapSoundCloudTrack(resolved) };
             }
             if (resolved?.kind === "playlist" && Array.isArray(resolved.tracks)) {
                 const tracks = resolved.tracks
-                    .filter(t => t?.streamable && t.media?.transcodings?.length)
+                    .filter(t => t?.streamable && rankSoundCloudTranscodings(t.media?.transcodings).length > 0)
                     .slice(0, 50)
                     .map(t => mapSoundCloudTrack(t));
                 return { type: "playlist", name: resolved.title || "SoundCloud Playlist", tracks };
@@ -612,40 +949,60 @@ async function resolveSoundCloudUrl(url, fetchImpl = fetch) {
     return null;
 }
 
-async function resolveSoundCloudStreamUrl(track, fetchImpl = fetch) {
-    let transcodingUrl = track.soundcloudTranscodingUrl || null;
+async function resolveSoundCloudStreamCandidates(track, fetchImpl = fetch) {
+    let transcodings = Array.isArray(track.soundcloudTranscodings) && track.soundcloudTranscodings.length > 0
+        ? track.soundcloudTranscodings
+        : (track.soundcloudTranscodingUrl
+            ? [{ url: track.soundcloudTranscodingUrl, protocol: track.soundcloudProtocol || "" }]
+            : []);
 
-    if (!transcodingUrl && track.url && isSoundCloudUrl(track.url)) {
+    if (transcodings.length === 0 && track.url && isSoundCloudUrl(track.url)) {
         const resolved = await resolveSoundCloudUrl(track.url, fetchImpl);
         if (resolved?.type === "track") {
-            transcodingUrl = resolved.track.soundcloudTranscodingUrl;
+            transcodings = resolved.track.soundcloudTranscodings || [];
         }
     }
-    if (!transcodingUrl) return null;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-            const clientId = await getSoundCloudClientId({ forceRefresh: attempt > 0, fetchImpl });
-            const sep = transcodingUrl.includes("?") ? "&" : "?";
-            const response = await fetchWithTimeout(
-                `${transcodingUrl}${sep}client_id=${encodeURIComponent(clientId)}`,
-                {},
-                HTTP_TIMEOUT_MS,
-                fetchImpl
-            );
-            if ((response.status === 401 || response.status === 403) && attempt === 0) {
-                cachedSoundCloudClientId = null;
-                continue;
-            }
-            if (!response.ok) return null;
+    const mediaUrls = [];
+    for (const transcoding of transcodings) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+                const clientId = await getSoundCloudClientId({ forceRefresh: attempt > 0, fetchImpl });
+                const sep = transcoding.url.includes("?") ? "&" : "?";
+                const response = await fetchWithTimeout(
+                    `${transcoding.url}${sep}client_id=${encodeURIComponent(clientId)}`,
+                    {},
+                    HTTP_TIMEOUT_MS,
+                    fetchImpl
+                );
+                if ((response.status === 401 || response.status === 403) && attempt === 0) {
+                    cachedSoundCloudClientId = null;
+                    continue;
+                }
+                if (!response.ok) break;
 
-            const data = await response.json();
-            if (data?.url && await probeAudioUrl(data.url, {}, fetchImpl)) {
-                return data.url;
+                const data = await response.json();
+                if (data?.url) {
+                    mediaUrls.push({
+                        url: data.url,
+                        isHls: transcoding.protocol === "hls" || isHlsUrl(data.url)
+                    });
+                }
+                break;
+            } catch (error) {
+                console.warn("[Music] SoundCloud transcoding resolve failed:", error.message);
+                if (attempt === 0) cachedSoundCloudClientId = null;
             }
-        } catch (error) {
-            console.warn("[Music] SoundCloud stream resolve failed:", error.message);
-            if (attempt === 0) cachedSoundCloudClientId = null;
+        }
+    }
+    return mediaUrls;
+}
+
+async function resolveSoundCloudStreamUrl(track, fetchImpl = fetch) {
+    const candidates = await resolveSoundCloudStreamCandidates(track, fetchImpl);
+    for (const candidate of candidates) {
+        if (await probeAudioUrl(candidate.url, {}, fetchImpl)) {
+            return candidate.url;
         }
     }
     return null;
@@ -712,29 +1069,38 @@ async function getSpotifyOEmbedTitle(spotifyUrl, fetchImpl = fetch) {
     }
 }
 
-// ===== UNIFIED MULTI-SOURCE SEARCH & STREAM RESOLVER =====
+// ===== UNIFIED MULTI-SOURCE SEARCH & VERIFIED STREAM RESOLVER =====
 
 async function searchTrackMultiSource(query, options = {}) {
     const fetchImpl = options.fetchImpl || fetch;
 
-    // Priority 1: YouTube anonymous search
     const ytResults = await searchYouTubeAnonymous(query, { limit: 1, fetchImpl });
     if (ytResults.length > 0) {
         return ytResults[0];
     }
 
-    // Priority 2: SoundCloud anonymous search
     const scResults = await searchSoundCloudAnonymous(query, { limit: 1, fetchImpl });
     if (scResults.length > 0) {
         return scResults[0];
     }
 
-    // Priority 3: Audius open API search
     const audiusResults = await searchAudiusAnonymous(query, { limit: 1, fetchImpl });
     if (audiusResults.length > 0) {
         return audiusResults[0];
     }
 
+    return null;
+}
+
+async function tryBuildResource(streamUrl, createResource, resourceOptions) {
+    try {
+        const built = await createResource(streamUrl, resourceOptions);
+        if (built?.resource) {
+            return built;
+        }
+    } catch (error) {
+        console.warn(`[Music] Audio stream build failed (${streamUrl.slice(0, 60)}...):`, error.message || error);
+    }
     return null;
 }
 
@@ -745,11 +1111,10 @@ async function resolvePlayableResource(song, options = {}) {
 
     // A. Direct audio URL
     if (song.source === "Direct" || isDirectAudioUrl(song.url)) {
-        if (await probeAudioUrl(song.url, {}, fetchImpl)) {
-            const { resource, cleanup } = createResource(song.url);
+        const built = await tryBuildResource(song.url, createResource, { fetchImpl, isHls: isHlsUrl(song.url) });
+        if (built) {
             return {
-                resource,
-                cleanup,
+                ...built,
                 resolvedSource: "Direct Audio",
                 resolvedTitle: song.title,
                 resolvedUrl: song.url
@@ -759,16 +1124,17 @@ async function resolvePlayableResource(song, options = {}) {
 
     // B. SoundCloud track directly
     if (song.source === "SoundCloud") {
-        const scUrl = await resolveSoundCloudStreamUrl(song, fetchImpl);
-        if (scUrl) {
-            const { resource, cleanup } = createResource(scUrl);
-            return {
-                resource,
-                cleanup,
-                resolvedSource: "SoundCloud",
-                resolvedTitle: song.title,
-                resolvedUrl: song.url
-            };
+        const scCandidates = await resolveSoundCloudStreamCandidates(song, fetchImpl);
+        for (const media of scCandidates) {
+            const built = await tryBuildResource(media.url, createResource, { fetchImpl, isHls: media.isHls });
+            if (built) {
+                return {
+                    ...built,
+                    resolvedSource: "SoundCloud",
+                    resolvedTitle: song.title,
+                    resolvedUrl: song.url
+                };
+            }
         }
     }
 
@@ -776,30 +1142,35 @@ async function resolvePlayableResource(song, options = {}) {
     if (song.source === "Audius") {
         const audiusUrl = await resolveAudiusStreamUrl(song, fetchImpl);
         if (audiusUrl) {
-            const { resource, cleanup } = createResource(audiusUrl);
-            return {
-                resource,
-                cleanup,
-                resolvedSource: "Audius",
-                resolvedTitle: song.title,
-                resolvedUrl: song.url
-            };
+            const built = await tryBuildResource(audiusUrl, createResource, { fetchImpl, isHls: false });
+            if (built) {
+                return {
+                    ...built,
+                    resolvedSource: "Audius",
+                    resolvedTitle: song.title,
+                    resolvedUrl: song.url
+                };
+            }
         }
     }
 
-    // D. YouTube anonymous first (using youtubei.js multi-client, ZERO cookies!)
+    // D. YouTube anonymous first (using youtubei.js multi-client + Platform.shim.eval, ZERO cookies!)
     const videoId = song.videoId || extractYouTubeVideoId(song.url);
     if (videoId) {
         const ytStream = await resolveYouTubeStreamUrlAnonymous(videoId, fetchImpl);
         if (ytStream?.streamUrl) {
-            const { resource, cleanup } = createResource(ytStream.streamUrl);
-            return {
-                resource,
-                cleanup,
-                resolvedSource: `YouTube (${ytStream.clientName})`,
-                resolvedTitle: song.title,
-                resolvedUrl: song.url
-            };
+            const built = await tryBuildResource(ytStream.streamUrl, createResource, {
+                fetchImpl,
+                isHls: isHlsUrl(ytStream.streamUrl)
+            });
+            if (built) {
+                return {
+                    ...built,
+                    resolvedSource: `YouTube (${ytStream.clientName})`,
+                    resolvedTitle: song.title,
+                    resolvedUrl: song.url
+                };
+            }
         }
 
         // Secondary YouTube attempt via play-dl (also cookie-free) if available
@@ -814,7 +1185,7 @@ async function resolvePlayableResource(song, options = {}) {
                     if (stream?.stream) {
                         const resource = createAudioResource(stream.stream, {
                             inputType: stream.type,
-                            inlineVolume: true
+                            inlineVolume: false
                         });
                         return {
                             resource,
@@ -840,18 +1211,19 @@ async function resolvePlayableResource(song, options = {}) {
     // E. Automatic cookie-free fallback to SoundCloud when YouTube blocks server IP!
     if (fallbackQuery && song.source !== "SoundCloud") {
         console.log(`[Music] YouTube stream blocked/unavailable for "${song.title}"; falling back to SoundCloud for "${fallbackQuery}"...`);
-        const scCandidates = await searchSoundCloudAnonymous(fallbackQuery, { limit: 3, fetchImpl });
-        for (const candidate of scCandidates) {
-            const scStreamUrl = await resolveSoundCloudStreamUrl(candidate, fetchImpl);
-            if (scStreamUrl) {
-                const { resource, cleanup } = createResource(scStreamUrl);
-                return {
-                    resource,
-                    cleanup,
-                    resolvedSource: "SoundCloud (Auto-Fallback)",
-                    resolvedTitle: candidate.title,
-                    resolvedUrl: candidate.url
-                };
+        const scTracks = await searchSoundCloudAnonymous(fallbackQuery, { limit: 3, fetchImpl });
+        for (const candidate of scTracks) {
+            const mediaList = await resolveSoundCloudStreamCandidates(candidate, fetchImpl);
+            for (const media of mediaList) {
+                const built = await tryBuildResource(media.url, createResource, { fetchImpl, isHls: media.isHls });
+                if (built) {
+                    return {
+                        ...built,
+                        resolvedSource: "SoundCloud (Auto-Fallback)",
+                        resolvedTitle: candidate.title,
+                        resolvedUrl: candidate.url
+                    };
+                }
             }
         }
     }
@@ -863,14 +1235,15 @@ async function resolvePlayableResource(song, options = {}) {
         for (const candidate of audiusCandidates) {
             const audiusStreamUrl = await resolveAudiusStreamUrl(candidate, fetchImpl);
             if (audiusStreamUrl) {
-                const { resource, cleanup } = createResource(audiusStreamUrl);
-                return {
-                    resource,
-                    cleanup,
-                    resolvedSource: "Audius (Auto-Fallback)",
-                    resolvedTitle: candidate.title,
-                    resolvedUrl: candidate.url
-                };
+                const built = await tryBuildResource(audiusStreamUrl, createResource, { fetchImpl, isHls: false });
+                if (built) {
+                    return {
+                        ...built,
+                        resolvedSource: "Audius (Auto-Fallback)",
+                        resolvedTitle: candidate.title,
+                        resolvedUrl: candidate.url
+                    };
+                }
             }
         }
     }
@@ -892,15 +1265,21 @@ module.exports = {
     extractYouTubePlaylistId,
     isSoundCloudUrl,
     isDirectAudioUrl,
+    isHlsUrl,
+    parseHlsPlaylist,
     probeAudioUrl,
+    createHlsInputStream,
+    createHttpInputStream,
     createFfmpegAudioResource,
     searchYouTubeAnonymous,
     getYouTubeVideoMetadata,
     getYouTubePlaylistTracks,
     resolveYouTubeStreamUrlAnonymous,
     getSoundCloudClientId,
+    rankSoundCloudTranscodings,
     searchSoundCloudAnonymous,
     resolveSoundCloudUrl,
+    resolveSoundCloudStreamCandidates,
     resolveSoundCloudStreamUrl,
     searchAudiusAnonymous,
     resolveAudiusStreamUrl,

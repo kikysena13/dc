@@ -4,7 +4,7 @@ const HELP_PAGES = [
 	{
 		title: "🤖 AI Chat",
 		description: [
-			"`!ai <pertanyaan>` — Bertanya atau mengobrol dengan AI.",
+			"`r!ai <pertanyaan>` — Bertanya atau mengobrol dengan AI.",
 			"Reply ke pesan **Reysie-Chan** untuk melanjutkan percakapan.",
 			"Mention bot + pesan untuk memulai obrolan."
 		].join("\n")
@@ -12,61 +12,62 @@ const HELP_PAGES = [
 	{
 		title: "🎵 Musik",
 		description: [
-			"`!play <judul/url>` / `!p <judul/url>` — Cari lagu langsung atau putar link YouTube, SoundCloud, Audius, dan Spotify (100% tanpa cookies/akun pribadi).",
-			"`!pause`, `!resume`, `!skip` / `!s`, `!stop` — Kontrol playback.",
-			"`!queue` / `!q`, `!nowplaying` / `!np` — Lihat queue atau lagu aktif.",
-			"`!loop`, `!loopqueue` / `!lq` — Atur loop lagu atau seluruh queue.",
-			"`!shuffle`, `!remove <nomor>`, `!clear` — Atur isi queue.",
-			"`!leave` / `!dc` / `!disconnect` — Keluar dari voice channel.",
-			"`!musichelp` / `!help music` — Bantuan musik lebih lengkap."
+			"`r!play <judul/url>` / `r!p <judul/url>` — Cari lagu langsung atau putar link YouTube, SoundCloud, Audius, dan Spotify (100% tanpa cookies/akun pribadi).",
+			"`r!pause`, `r!resume`, `r!skip` / `r!s`, `r!stop` — Kontrol playback.",
+			"`r!queue` / `r!q`, `r!nowplaying` / `r!np` — Lihat queue atau lagu aktif.",
+			"`r!loop`, `r!loopqueue` / `r!lq` — Atur loop lagu atau seluruh queue.",
+			"`r!shuffle`, `r!remove <nomor>`, `r!clear` — Atur isi queue.",
+			"`r!leave` / `r!dc` / `r!disconnect` — Keluar dari voice channel.",
+			"`r!musichelp` / `r!help music` — Bantuan musik lebih lengkap."
 		].join("\n")
 	},
 	{
 		title: "🧰 Informasi & Utility",
 		description: [
-			"`!help` / `!commands` — Tampilkan daftar semua command bot.",
-			"`!stay` / `stay` (alias: `!jaga`) — Stay 24/7 di voice channel selamanya (auto-reconnect & auto-rejoin setelah restart). Mendukung `!stay <#channel|ID>`, `!stay status`, dan `!stay off` / `!unstay`.",
-			"`!clearcache` / `!clearcache all` — Bersihkan cache RAM bot (pesan, AI chat, queue idle). Memerlukan izin **Manage Server**.",
-			"`!ban @member` / `!unban @member` — Blokir atau izinkan member masuk voice (Manage Server; bot perlu Move Members).",
-			"`music` / `!music` — Daftar lagu.",
-			"`!randomcode [panjang] [jumlah] [tipe]` — Membuat kode acak; panjang 1–50, jumlah 1–10. Tipe: `alphanumeric`, `uppercase`, `lowercase`, `numbers`, `hex`.",
-			"`!randomcode help` — Bantuan generator kode. Alias: `!code`, `!gencode`, `!buatcode` (juga tersedia tanpa `!`).",
-			"`!rules` / `!rule` — Peraturan server. `!rules help` — Bantuan rules.",
-			"`!roleml` — Informasi role server.",
-			"`!task` / `!tasks` / `!todo` — Daftar tugas dan informasi profil.",
-			"`!website` / `!web` / `!rank` — Link dashboard leaderboard.",
-			"`!spenderlb` — Link Top WHELL & LEVIA. `!arenalb` — Link Arena.",
-			"`input` / `!input` / `format` / `!format` — Contoh format member manual.",
-			"`list` / `!list` — Daftar member manual dengan pagination.",
-			"`test` — Tes respons bot."
+			"`r!help` / `r!commands` — Tampilkan daftar semua command bot (prefix `r!` atau `R!`).",
+			"`r!stay` (alias: `r!jaga`) — Stay 24/7 di voice channel selamanya (auto-reconnect & auto-rejoin setelah restart). Mendukung `r!stay <#channel|ID>`, `r!stay status`, dan `r!stay off` / `r!unstay`.",
+			"`r!clearcache` / `r!clearcache all` — Bersihkan cache RAM bot (pesan, AI chat, queue idle). Memerlukan izin **Manage Server**.",
+			"`r!ban @member` / `r!unban @member` — Blokir atau izinkan member masuk voice (Manage Server; bot perlu Move Members).",
+			"`r!music` — Daftar lagu.",
+			"`r!randomcode [panjang] [jumlah] [tipe]` — Membuat kode acak; panjang 1–50, jumlah 1–10. Tipe: `alphanumeric`, `uppercase`, `lowercase`, `numbers`, `hex`.",
+			"`r!randomcode help` — Bantuan generator kode. Alias: `r!code`, `r!gencode`, `r!buatcode`.",
+			"`r!rules` / `r!rule` — Peraturan server. `r!rules help` — Bantuan rules.",
+			"`r!roleml` — Informasi role server.",
+			"`r!task` / `r!tasks` / `r!todo` — Daftar tugas dan informasi profil.",
+			"`r!jadwal` / `r!schedule` — Jadwal belajar mingguan.",
+			"`r!website` / `r!web` / `r!rank` — Link dashboard leaderboard.",
+			"`r!spenderlb` — Link Top WHELL & LEVIA. `r!arenalb` — Link Arena.",
+			"`r!input` / `r!format` — Contoh format member manual.",
+			"`r!list` — Daftar member manual dengan pagination.",
+			"`r!test` — Tes respons bot."
 		].join("\n")
 	},
 	{
 		title: "📢 Pengumuman & Arena",
 		description: [
-			"`!annoucnment <isi>` — Pengumuman SERVER UPDATE.",
-			"`!arenaannouncmnet <isi>` — Pengumuman ARENA UPDATE.",
-			"`!arenaevent <detail event>` — Umumkan event Arena dimulai.",
+			"`r!annoucnment <isi>` — Pengumuman SERVER UPDATE.",
+			"`r!arenaannouncmnet <isi>` — Pengumuman ARENA UPDATE.",
+			"`r!arenaevent <detail event>` — Umumkan event Arena dimulai.",
 			"Ketiga command ini menyebut `@everyone` dan memerlukan izin **Manage Messages**."
 		].join("\n")
 	},
 	{
 		title: "💰 Spending WHELL / LEVIA",
 		description: [
-			"`!whellevi add @member <nominal> [RP/$] <WHELL/LEVIA>` — Tambahkan spending.",
-			"`!whellevi set @member <nominal> [RP/$] <WHELL/LEVIA>` — Atur total spending.",
-			"`!whellevi cek @member` — Lihat spending.",
-			"`!whellevi reset @member <WHELL/LEVIA>` — Reset salah satu role.",
-			"`!whellevi resetall @member` — Reset kedua role.",
-			"Alias: `whellevi`, `!whelevi`, `whelevi`, `!spending`, `spending`.",
+			"`r!whellevi add @member <nominal> [RP/$] <WHELL/LEVIA>` — Tambahkan spending.",
+			"`r!whellevi set @member <nominal> [RP/$] <WHELL/LEVIA>` — Atur total spending.",
+			"`r!whellevi cek @member` — Lihat spending.",
+			"`r!whellevi reset @member <WHELL/LEVIA>` — Reset salah satu role.",
+			"`r!whellevi resetall @member` — Reset kedua role.",
+			"Alias: `r!whelevi`, `r!spending`.",
 			"Memerlukan izin **Manage Server**."
 		].join("\n")
 	},
 	{
 		title: "🖼️ Profil Member",
 		description: [
-			"`!addinputbio <bio>` — Simpan bio (1–120 karakter). Alias: `addinputbio`.",
-			"`!addinput <url> [crop=posisi]` — Atur background profil. Alias: `addinput`.",
+			"`r!addinputbio <bio>` — Simpan bio (1–120 karakter).",
+			"`r!addinput <url> [crop=posisi]` — Atur background profil.",
 			"Crop: `center`, `top`, `bottom`, `left`, `right`, `top-left`, `top-right`, `bottom-left`, `bottom-right`, `center-left`, `center-right`.",
 			"Background memerlukan spending minimal 10.000.000."
 		].join("\n")
@@ -78,24 +79,24 @@ function createHelpEmbeds() {
 		.setColor("#5865F2")
 		.setTitle(page.title)
 		.setDescription(page.description)
-		.setFooter({ text: "Command bantuan milik Reysie bot ini" }));
+		.setFooter({ text: "Prefix bot: r! atau R! • Reysie Bot" }));
 }
 
 async function handleHelpCommand(message) {
 	const parts = message.content.trim().toLowerCase().split(/\s+/);
 	const command = parts[0];
 
-	if (!["!help", "help", "!commands", "commands"].includes(command)) {
+	if (!["r!help", "r!commands"].includes(command)) {
 		return false;
 	}
 
 	// The music handler provides its own detailed help for this subcommand.
-	if ((command === "!help" || command === "help") && parts[1] === "music") {
+	if (command === "r!help" && parts[1] === "music") {
 		return false;
 	}
 
 	await message.reply({
-		content: "📚 **Daftar command Reysie bot ini** (bantuan musik: `!help music`)",
+		content: "📚 **Daftar command Reysie bot ini** (prefix `r!` / `R!` • bantuan musik: `r!help music`)",
 		embeds: createHelpEmbeds()
 	});
 	return true;
@@ -107,7 +108,7 @@ async function handleHelpInteraction(interaction) {
 	}
 
 	await interaction.reply({
-		content: "📚 **Daftar command Reysie bot ini**",
+		content: "📚 **Daftar command Reysie bot ini** (prefix `r!` / `R!`)",
 		embeds: createHelpEmbeds(),
 		ephemeral: true
 	});

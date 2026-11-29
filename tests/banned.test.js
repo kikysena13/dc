@@ -21,12 +21,14 @@ function createMessage(content, canManageGuild = true) {
 }
 
 async function run() {
-    const unauthorized = createMessage("!ban <@123>", false);
+    assert.strictEqual(await handleVoiceBanCommand(createMessage("!ban <@123>", true), dataFile), false);
+
+    const unauthorized = createMessage("r!ban <@123>", false);
     assert.strictEqual(await handleVoiceBanCommand(unauthorized, dataFile), true);
     assert.match(unauthorized.replies[0], /Manage Server/);
     assert.strictEqual(fs.existsSync(dataFile), false);
 
-    const banMessage = createMessage("!ban<@!123>");
+    const banMessage = createMessage("r!ban<@!123>");
     assert.strictEqual(await handleVoiceBanCommand(banMessage, dataFile), true);
     assert.match(banMessage.replies[0], /diblokir dari voice/);
     assert.deepStrictEqual(JSON.parse(fs.readFileSync(dataFile, "utf8")), { "guild-1": ["123"] });
@@ -45,7 +47,7 @@ async function run() {
     const otherGuildState = { ...voiceState, guild: { id: "guild-2" } };
     assert.strictEqual(await handleBannedVoiceStateUpdate({ channelId: null }, otherGuildState, dataFile), false);
 
-    const unbanMessage = createMessage("!unban <@123>");
+    const unbanMessage = createMessage("R!unban <@123>");
     assert.strictEqual(await handleVoiceBanCommand(unbanMessage, dataFile), true);
     assert.match(unbanMessage.replies[0], /diizinkan masuk voice/);
     assert.deepStrictEqual(JSON.parse(fs.readFileSync(dataFile, "utf8")), {});

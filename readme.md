@@ -2,7 +2,7 @@
 
 Bot Discord untuk komunitas dengan fitur musik, AI chat, leaderboard aktivitas dan spending, profil member, serta pengumuman Arena.
 
-> Gunakan `!help` atau `/help` di Discord untuk melihat bantuan command. Prefix command teks: `!` (beberapa command juga menerima alias tanpa prefix).
+> Gunakan `r!help` / `R!help` atau `/help` di Discord untuk melihat bantuan command. **Prefix command teks hanya `r!` atau `R!`** (tidak lagi memakai `!` atau tanpa prefix agar tidak bentrok dengan bot lain).
 
 ## Daftar Isi
 

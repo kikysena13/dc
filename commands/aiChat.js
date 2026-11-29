@@ -190,7 +190,7 @@ async function generateAIResponse(message, query) {
 async function handleAIChatCommand(message, args) {
     const query = args.join(" ").trim();
     if (!query) {
-        await message.reply("Gunakan format: `!ai <pertanyaan atau obrolanmu>`");
+        await message.reply("Gunakan format: `r!ai <pertanyaan atau obrolanmu>`");
         return true;
     }
 
