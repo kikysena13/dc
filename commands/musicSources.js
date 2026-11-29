@@ -8,17 +8,21 @@ const { createAudioResource, StreamType } = voice;
 // browser profiles, personal accounts, or local history.
 const ANONYMOUS_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const YOUTUBE_INNERTUBE_CLIENT_VERSION = "2.20250101.00.00";
-const YOUTUBE_STREAM_CLIENTS = ["TV", "ANDROID_VR", "IOS", "WEB_EMBEDDED", "WEB"];
+// Keep only the 2 fastest anonymous clients to avoid wasting 15-30s on blocked datacenter IPs.
+const YOUTUBE_STREAM_CLIENTS = ["TV", "ANDROID_VR"];
+const YOUTUBE_BLOCK_COOLDOWN_MS = 15 * 60 * 1000;
 const SOUNDCLOUD_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
-const PROBE_TIMEOUT_MS = 7_000;
-const HTTP_TIMEOUT_MS = 12_000;
-const FIRST_AUDIO_BYTE_TIMEOUT_MS = 12_000;
+const PROBE_TIMEOUT_MS = 3_500;
+const HTTP_TIMEOUT_MS = 8_000;
+const FIRST_AUDIO_BYTE_TIMEOUT_MS = 10_000;
 const MIN_VERIFIED_AUDIO_BYTES = 256;
 
 let cachedSoundCloudClientId = null;
 let cachedSoundCloudClientIdAt = 0;
+let soundCloudClientIdPromise = null;
 let youtubeiModulePromise = null;
-const youtubeiClients = new Map();
+let youtubeClientPromise = null;
+let youtubeStreamBlockedUntil = 0;
 
 function formatDuration(seconds) {
     const total = Math.floor(Number(seconds));
@@ -89,6 +93,14 @@ function isDirectAudioUrl(input) {
 
 function isHlsUrl(url) {
     return /\.m3u8(?:$|\?)/i.test(String(url || ""));
+}
+
+function isYouTubeOnCooldown(now = Date.now()) {
+    return youtubeStreamBlockedUntil > now;
+}
+
+function markYouTubeBlocked(now = Date.now()) {
+    youtubeStreamBlockedUntil = now + YOUTUBE_BLOCK_COOLDOWN_MS;
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS, fetchImpl = fetch) {
@@ -197,6 +209,18 @@ function parseHlsPlaylist(m3u8Text, baseUrl) {
     return { hasEncryption, initMapUrl, variantUrls, segmentUrls };
 }
 
+async function fetchBufferStrict(url, fetchImpl, abortSignal) {
+    const res = await fetchWithTimeout(url, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
+    if (!res.ok) {
+        throw new Error(`HLS segment HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0) {
+        throw new Error("HLS segment returned 0 bytes");
+    }
+    return buf;
+}
+
 async function createHlsInputStream(playlistUrl, options = {}) {
     const { fetchImpl = fetch, abortSignal = null, depth = 0 } = options;
     if (depth > 2) {
@@ -220,39 +244,33 @@ async function createHlsInputStream(playlistUrl, options = {}) {
         throw new Error("HLS playlist contains no playable audio segments");
     }
 
-    const queue = [];
-    if (parsed.initMapUrl) queue.push(parsed.initMapUrl);
-    queue.push(...parsed.segmentUrls);
+    // Fetch init.mp4 + first media segment IN PARALLEL so ffmpeg immediately receives
+    // both the MP4 header and real audio frames on the very first write!
+    const eagerUrls = [];
+    if (parsed.initMapUrl) eagerUrls.push(parsed.initMapUrl);
+    eagerUrls.push(parsed.segmentUrls[0]);
+    const remainingUrls = parsed.segmentUrls.slice(1);
 
-    // Fetch first chunk (init.mp4 or first segment) eagerly to fail fast if CDN rejects us.
-    const firstUrl = queue.shift();
-    const firstRes = await fetchWithTimeout(firstUrl, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
-    if (!firstRes.ok) {
-        throw new Error(`HLS first segment HTTP ${firstRes.status}`);
-    }
-    const firstBuf = Buffer.from(await firstRes.arrayBuffer());
-    if (firstBuf.length === 0) {
-        throw new Error("HLS first segment returned 0 bytes");
-    }
+    const eagerBuffers = await Promise.all(
+        eagerUrls.map(url => fetchBufferStrict(url, fetchImpl, abortSignal))
+    );
 
     const output = new PassThrough({ highWaterMark: 1024 * 256 });
-    output.write(firstBuf);
+    for (const buf of eagerBuffers) {
+        output.write(buf);
+    }
 
     // Stream remaining segments sequentially with backpressure into PassThrough -> ffmpeg stdin.
     (async () => {
         try {
-            for (const segmentUrl of queue) {
+            for (const segmentUrl of remainingUrls) {
                 if (abortSignal?.aborted || output.destroyed) break;
 
                 let segmentBuffer = null;
                 for (let retry = 0; retry < 2; retry++) {
                     if (abortSignal?.aborted || output.destroyed) break;
                     try {
-                        const segRes = await fetchWithTimeout(segmentUrl, { signal: abortSignal, redirect: "follow" }, HTTP_TIMEOUT_MS, fetchImpl);
-                        if (!segRes.ok) {
-                            throw new Error(`Segment HTTP ${segRes.status}`);
-                        }
-                        segmentBuffer = Buffer.from(await segRes.arrayBuffer());
+                        segmentBuffer = await fetchBufferStrict(segmentUrl, fetchImpl, abortSignal);
                         break;
                     } catch (segErr) {
                         if (retry === 1) throw segErr;
@@ -404,7 +422,6 @@ async function spawnVerifiedFfmpegPipe(inputStream, options = {}) {
 
     inputStream.pipe(ffmpegProcess.stdin);
 
-    // Wait for ffmpeg to actually produce real decoded audio bytes before handing to AudioPlayer!
     await new Promise((resolve, reject) => {
         let settled = false;
         let receivedBytes = 0;
@@ -516,7 +533,7 @@ async function createFfmpegAudioResource(streamUrl, options = {}) {
     throw new Error("Failed to create FFmpeg audio resource");
 }
 
-// ===== 1. YOUTUBE ANONYMOUS (ZERO COOKIES) =====
+// ===== 1. YOUTUBE ANONYMOUS (ZERO COOKIES, SINGLE SHARED INSTANCE) =====
 
 async function loadYouTubeiModule() {
     if (!youtubeiModulePromise) {
@@ -547,30 +564,25 @@ async function loadYouTubeiModule() {
     return youtubeiModulePromise;
 }
 
-async function getAnonymousYouTubeClient(clientKey = "DEFAULT") {
-    if (youtubeiClients.has(clientKey)) {
-        return youtubeiClients.get(clientKey);
+async function getAnonymousYouTubeClient() {
+    if (!youtubeClientPromise) {
+        youtubeClientPromise = (async () => {
+            const mod = await loadYouTubeiModule();
+            const Innertube = mod.Innertube || mod.default?.Innertube;
+            if (!Innertube) {
+                throw new Error("youtubei.js Innertube export unavailable");
+            }
+            return Innertube.create({
+                lang: "en",
+                location: "US",
+                retrieve_player: true
+            });
+        })().catch(error => {
+            youtubeClientPromise = null;
+            throw error;
+        });
     }
-
-    const mod = await loadYouTubeiModule();
-    const Innertube = mod.Innertube || mod.default?.Innertube;
-    const ClientType = mod.ClientType || mod.default?.ClientType || {};
-    if (!Innertube) {
-        throw new Error("youtubei.js Innertube export unavailable");
-    }
-
-    const createOptions = {
-        lang: "en",
-        location: "US",
-        retrieve_player: true
-    };
-    if (clientKey !== "DEFAULT" && ClientType[clientKey]) {
-        createOptions.client_type = ClientType[clientKey];
-    }
-
-    const client = await Innertube.create(createOptions);
-    youtubeiClients.set(clientKey, client);
-    return client;
+    return youtubeClientPromise;
 }
 
 async function searchYouTubeAnonymous(query, options = {}) {
@@ -638,7 +650,7 @@ async function searchYouTubeAnonymous(query, options = {}) {
     }
 
     try {
-        const yt = await getAnonymousYouTubeClient("DEFAULT");
+        const yt = await getAnonymousYouTubeClient();
         const search = await yt.search(query, { type: "video" });
         const videos = (search?.videos || []).slice(0, limit);
         return videos
@@ -663,32 +675,12 @@ async function searchYouTubeAnonymous(query, options = {}) {
 async function getYouTubeVideoMetadata(videoId, fetchImpl = fetch) {
     const url = `https://www.youtube.com/watch?v=${videoId}`;
 
-    try {
-        const yt = await getAnonymousYouTubeClient("DEFAULT");
-        const info = await yt.getBasicInfo(videoId);
-        const details = info?.basic_info;
-        if (details?.title) {
-            return {
-                title: details.title,
-                url,
-                videoId,
-                duration: formatDuration(details.duration || 0),
-                durationSec: Number(details.duration || 0),
-                thumbnail: details.thumbnail?.[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                channel: details.author || details.channel?.name || "YouTube",
-                source: "YouTube",
-                searchQuery: cleanSearchTitle(details.title)
-            };
-        }
-    } catch (error) {
-        console.warn("[Music] youtubei.js metadata lookup failed, trying oEmbed:", error.message);
-    }
-
+    // Fast public oEmbed first (~150ms, never downloads 2MB player JS).
     try {
         const response = await fetchWithTimeout(
             `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
             {},
-            HTTP_TIMEOUT_MS,
+            5_000,
             fetchImpl
         );
         if (response.ok) {
@@ -706,7 +698,28 @@ async function getYouTubeVideoMetadata(videoId, fetchImpl = fetch) {
             };
         }
     } catch (error) {
-        console.warn("[Music] YouTube oEmbed failed:", error.message);
+        console.warn("[Music] YouTube oEmbed failed, trying youtubei.js:", error.message);
+    }
+
+    try {
+        const yt = await getAnonymousYouTubeClient();
+        const info = await yt.getBasicInfo(videoId);
+        const details = info?.basic_info;
+        if (details?.title) {
+            return {
+                title: details.title,
+                url,
+                videoId,
+                duration: formatDuration(details.duration || 0),
+                durationSec: Number(details.duration || 0),
+                thumbnail: details.thumbnail?.[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                channel: details.author || details.channel?.name || "YouTube",
+                source: "YouTube",
+                searchQuery: cleanSearchTitle(details.title)
+            };
+        }
+    } catch (error) {
+        console.warn("[Music] youtubei.js metadata lookup failed:", error.message);
     }
 
     return null;
@@ -714,7 +727,7 @@ async function getYouTubeVideoMetadata(videoId, fetchImpl = fetch) {
 
 async function getYouTubePlaylistTracks(playlistId) {
     try {
-        const yt = await getAnonymousYouTubeClient("DEFAULT");
+        const yt = await getAnonymousYouTubeClient();
         const playlist = await yt.getPlaylist(playlistId);
         const items = (playlist?.videos || []).slice(0, 50);
         const tracks = items
@@ -742,19 +755,30 @@ async function getYouTubePlaylistTracks(playlistId) {
 }
 
 async function resolveYouTubeStreamUrlAnonymous(videoId, fetchImpl = fetch) {
+    if (isYouTubeOnCooldown()) {
+        return { streamUrl: null, clientName: null, blockedByCooldown: true };
+    }
+
+    let yt;
+    try {
+        yt = await getAnonymousYouTubeClient();
+    } catch (error) {
+        console.log(`[Music] YouTube client init failed: ${error.message}`);
+        return { streamUrl: null, clientName: null, blocked: false };
+    }
+
+    let sawIpOrLoginBlock = false;
+
     for (const clientName of YOUTUBE_STREAM_CLIENTS) {
         try {
-            const yt = await getAnonymousYouTubeClient(clientName);
-            let info;
-            try {
-                info = await yt.getBasicInfo(videoId, clientName);
-            } catch (clientArgError) {
-                info = await yt.getBasicInfo(videoId);
-            }
-
+            const info = await yt.getBasicInfo(videoId, clientName);
             const playability = info?.playability_status?.status;
+            const reason = String(info?.playability_status?.reason || "");
             if (playability && playability !== "OK") {
-                console.log(`[Music] YouTube (${clientName}) unavailable: ${playability} - ${info?.playability_status?.reason || ""}`);
+                console.log(`[Music] YouTube (${clientName}) unavailable: ${playability} - ${reason}`);
+                if (playability === "LOGIN_REQUIRED" || /sign in|bot|confirm/i.test(reason)) {
+                    sawIpOrLoginBlock = true;
+                }
                 continue;
             }
 
@@ -780,17 +804,25 @@ async function resolveYouTubeStreamUrlAnonymous(videoId, fetchImpl = fetch) {
 
             const reachable = await probeAudioUrl(streamUrl, {}, fetchImpl);
             if (reachable) {
-                return { streamUrl, clientName };
+                youtubeStreamBlockedUntil = 0;
+                return { streamUrl, clientName, blocked: false };
             }
+            sawIpOrLoginBlock = true;
             console.log(`[Music] YouTube (${clientName}) stream URL rejected by server (likely 403/IP block).`);
         } catch (error) {
             console.log(`[Music] YouTube (${clientName}) extraction failed: ${error.message}`);
         }
     }
-    return null;
+
+    if (sawIpOrLoginBlock) {
+        markYouTubeBlocked();
+        console.warn("[Music] YouTube blocked this server IP; switching directly to SoundCloud for 15 minutes for fast playback.");
+    }
+
+    return { streamUrl: null, clientName: null, blocked: sawIpOrLoginBlock };
 }
 
-// ===== 2. SOUNDCLOUD ANONYMOUS (ZERO COOKIES, ZERO ACCOUNT) =====
+// ===== 2. SOUNDCLOUD ANONYMOUS (ZERO COOKIES, ZERO ACCOUNT, PARALLEL DISCOVERY) =====
 
 async function getSoundCloudClientId(options = {}) {
     const { forceRefresh = false, fetchImpl = fetch, now = Date.now() } = options;
@@ -803,31 +835,49 @@ async function getSoundCloudClientId(options = {}) {
         return cachedSoundCloudClientId;
     }
 
-    const htmlResponse = await fetchWithTimeout("https://soundcloud.com", {}, HTTP_TIMEOUT_MS, fetchImpl);
-    if (!htmlResponse.ok) {
-        throw new Error(`SoundCloud homepage returned ${htmlResponse.status}`);
+    if (!forceRefresh && soundCloudClientIdPromise && fetchImpl === fetch) {
+        return soundCloudClientIdPromise;
     }
-    const html = await htmlResponse.text();
-    const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'>]+\.js/g)]
-        .map(match => match[0]);
 
-    for (const scriptUrl of scriptUrls.slice(-10).reverse()) {
-        try {
-            const jsResponse = await fetchWithTimeout(scriptUrl, {}, HTTP_TIMEOUT_MS, fetchImpl);
-            if (!jsResponse.ok) continue;
-            const jsText = await jsResponse.text();
-            const match = jsText.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
-            if (match) {
-                cachedSoundCloudClientId = match[1];
+    const discover = (async () => {
+        const htmlResponse = await fetchWithTimeout("https://soundcloud.com", {}, HTTP_TIMEOUT_MS, fetchImpl);
+        if (!htmlResponse.ok) {
+            throw new Error(`SoundCloud homepage returned ${htmlResponse.status}`);
+        }
+        const html = await htmlResponse.text();
+        const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"'>]+\.js/g)]
+            .map(match => match[0]);
+
+        const candidateScripts = scriptUrls.slice(-8).reverse();
+        const results = await Promise.allSettled(
+            candidateScripts.map(async scriptUrl => {
+                const jsResponse = await fetchWithTimeout(scriptUrl, {}, HTTP_TIMEOUT_MS, fetchImpl);
+                if (!jsResponse.ok) return null;
+                const jsText = await jsResponse.text();
+                const match = jsText.match(/client_id\s*:\s*"([a-zA-Z0-9]{20,40})"/);
+                return match ? match[1] : null;
+            })
+        );
+
+        for (const result of results) {
+            if (result.status === "fulfilled" && result.value) {
+                cachedSoundCloudClientId = result.value;
                 cachedSoundCloudClientIdAt = now;
                 return cachedSoundCloudClientId;
             }
-        } catch (error) {
-            // Try next public bundle script.
         }
+
+        throw new Error("Could not discover public SoundCloud client_id");
+    })();
+
+    if (fetchImpl === fetch) {
+        soundCloudClientIdPromise = discover.finally(() => {
+            soundCloudClientIdPromise = null;
+        });
+        return soundCloudClientIdPromise;
     }
 
-    throw new Error("Could not discover public SoundCloud client_id");
+    return discover;
 }
 
 function rankSoundCloudTranscodings(transcodings) {
@@ -964,7 +1014,7 @@ async function resolveSoundCloudStreamCandidates(track, fetchImpl = fetch) {
     }
 
     const mediaUrls = [];
-    for (const transcoding of transcodings) {
+    for (const transcoding of transcodings.slice(0, 2)) {
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
                 const clientId = await getSoundCloudClientId({ forceRefresh: attempt > 0, fetchImpl });
@@ -1069,10 +1119,19 @@ async function getSpotifyOEmbedTitle(spotifyUrl, fetchImpl = fetch) {
     }
 }
 
-// ===== UNIFIED MULTI-SOURCE SEARCH & VERIFIED STREAM RESOLVER =====
+// ===== UNIFIED MULTI-SOURCE SEARCH & FAST VERIFIED STREAM RESOLVER =====
 
 async function searchTrackMultiSource(query, options = {}) {
     const fetchImpl = options.fetchImpl || fetch;
+
+    // If YouTube streaming is already known to be IP-blocked on this host,
+    // search SoundCloud directly so the song plays in ~1-2s instead of waiting on YouTube!
+    if (isYouTubeOnCooldown()) {
+        const scFast = await searchSoundCloudAnonymous(query, { limit: 1, fetchImpl });
+        if (scFast.length > 0) {
+            return scFast[0];
+        }
+    }
 
     const ytResults = await searchYouTubeAnonymous(query, { limit: 1, fetchImpl });
     if (ytResults.length > 0) {
@@ -1122,7 +1181,7 @@ async function resolvePlayableResource(song, options = {}) {
         }
     }
 
-    // B. SoundCloud track directly
+    // B. SoundCloud track directly (fastest path on cloud hosts!)
     if (song.source === "SoundCloud") {
         const scCandidates = await resolveSoundCloudStreamCandidates(song, fetchImpl);
         for (const media of scCandidates) {
@@ -1154,9 +1213,14 @@ async function resolvePlayableResource(song, options = {}) {
         }
     }
 
-    // D. YouTube anonymous first (using youtubei.js multi-client + Platform.shim.eval, ZERO cookies!)
+    // D. YouTube anonymous first — pre-fetch SoundCloud fallback IN PARALLEL so if YouTube
+    // is blocked on this server IP, fallback takes 0 extra search time!
     const videoId = song.videoId || extractYouTubeVideoId(song.url);
-    if (videoId) {
+    const scFallbackPromise = (fallbackQuery && song.source !== "SoundCloud")
+        ? searchSoundCloudAnonymous(fallbackQuery, { limit: 3, fetchImpl }).catch(() => [])
+        : Promise.resolve([]);
+
+    if (videoId && !isYouTubeOnCooldown()) {
         const ytStream = await resolveYouTubeStreamUrlAnonymous(videoId, fetchImpl);
         if (ytStream?.streamUrl) {
             const built = await tryBuildResource(ytStream.streamUrl, createResource, {
@@ -1173,8 +1237,8 @@ async function resolvePlayableResource(song, options = {}) {
             }
         }
 
-        // Secondary YouTube attempt via play-dl (also cookie-free) if available
-        if (options.tryPlayDl !== false) {
+        // Only try play-dl if YouTube wasn't already flagged as IP/login blocked.
+        if (!ytStream?.blocked && options.tryPlayDl !== false) {
             try {
                 const play = require("play-dl");
                 if (typeof play?.stream === "function") {
@@ -1208,10 +1272,9 @@ async function resolvePlayableResource(song, options = {}) {
         }
     }
 
-    // E. Automatic cookie-free fallback to SoundCloud when YouTube blocks server IP!
+    // E. Instant SoundCloud fallback (already fetched in parallel!)
     if (fallbackQuery && song.source !== "SoundCloud") {
-        console.log(`[Music] YouTube stream blocked/unavailable for "${song.title}"; falling back to SoundCloud for "${fallbackQuery}"...`);
-        const scTracks = await searchSoundCloudAnonymous(fallbackQuery, { limit: 3, fetchImpl });
+        const scTracks = await scFallbackPromise;
         for (const candidate of scTracks) {
             const mediaList = await resolveSoundCloudStreamCandidates(candidate, fetchImpl);
             for (const media of mediaList) {
@@ -1228,7 +1291,7 @@ async function resolvePlayableResource(song, options = {}) {
         }
     }
 
-    // F. Automatic cookie-free fallback to Audius Open API!
+    // F. Automatic cookie-free fallback to Audius Open API
     if (fallbackQuery && song.source !== "Audius") {
         console.log(`[Music] Falling back to Audius Open API for "${fallbackQuery}"...`);
         const audiusCandidates = await searchAudiusAnonymous(fallbackQuery, { limit: 3, fetchImpl });
@@ -1251,10 +1314,21 @@ async function resolvePlayableResource(song, options = {}) {
     return null;
 }
 
+async function warmUpMusicSources() {
+    try {
+        await getSoundCloudClientId();
+        console.info("[Music] SoundCloud anonymous client pre-warmed.");
+    } catch (error) {
+        console.warn("[Music] SoundCloud warm-up skipped:", error.message);
+    }
+}
+
 function cleanupMusicSourcesCache() {
     cachedSoundCloudClientId = null;
     cachedSoundCloudClientIdAt = 0;
-    youtubeiClients.clear();
+    soundCloudClientIdPromise = null;
+    youtubeClientPromise = null;
+    youtubeStreamBlockedUntil = 0;
 }
 
 module.exports = {
@@ -1266,6 +1340,8 @@ module.exports = {
     isSoundCloudUrl,
     isDirectAudioUrl,
     isHlsUrl,
+    isYouTubeOnCooldown,
+    markYouTubeBlocked,
     parseHlsPlaylist,
     probeAudioUrl,
     createHlsInputStream,
@@ -1286,5 +1362,6 @@ module.exports = {
     getSpotifyOEmbedTitle,
     searchTrackMultiSource,
     resolvePlayableResource,
+    warmUpMusicSources,
     cleanupMusicSourcesCache
 };

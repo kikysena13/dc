@@ -74,6 +74,7 @@ const {
 } = require("./commands/stay");
 const { handleRandomCodeCommand } = require("./commands/buatcoderrandom");
 const { handlePlayMusicCommand } = require("./commands/playmusic");
+const { warmUpMusicSources } = require("./commands/musicSources");
 const { handleRulesCommand } = require("./commands/rules");
 const { handleArenaEventCommand } = require("./commands/Arenaplay");
 const { handleRoleInfoCommand } = require("./commands/Roleinfo");
@@ -633,6 +634,9 @@ client.once('ready', () => {
     console.log(`Client has been logged into! ${client.user.username}`);
     startCacheCleanupScheduler(client, {
         cleanupProcessedMessages: cleanupProcessedMessageIds
+    });
+    warmUpMusicSources().catch(error => {
+        console.warn("Music warm-up warning:", error.message || error);
     });
     restoreStayConnections(client).catch(error => {
         console.error("Failed to restore 24/7 stay voice connections:", error);

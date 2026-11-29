@@ -712,9 +712,9 @@ async function searchAndPlay(message, query) {
         if (!queue.playing) {
             try {
                 console.log(`✅ About to setup connection for guild: ${message.guild.id}`);
+                loadingMsg.edit(`⏳ Memuat audio **${songInfo.title}**...`).catch(() => {});
                 await setupConnection(message, voiceChannel);
                 console.log(`✅ Connection setup successful, playing song...`);
-                await loadingMsg.edit(`⏳ Memuat audio **${songInfo.title}**...`).catch(() => {});
                 await playSong(message.guild.id, queue.songs[0]);
                 await loadingMsg.delete().catch(() => {});
             } catch (connectionError) {

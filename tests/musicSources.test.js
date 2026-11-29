@@ -22,6 +22,8 @@ const {
     extractYouTubePlaylistId,
     isSoundCloudUrl,
     isDirectAudioUrl,
+    isYouTubeOnCooldown,
+    markYouTubeBlocked,
     parseHlsPlaylist,
     createHlsInputStream,
     searchTrackMultiSource,
@@ -286,7 +288,23 @@ async function run() {
     });
     assert.strictEqual(parsePrefixedCommand("!play komang"), null);
 
+    // 10. YouTube block cooldown skips YouTube and goes straight to SoundCloud immediately
     cleanupMusicSourcesCache();
+    assert.strictEqual(isYouTubeOnCooldown(), false);
+    markYouTubeBlocked();
+    assert.strictEqual(isYouTubeOnCooldown(), true);
+    let ytCalledDuringCooldown = false;
+    const cooldownTrack = await searchTrackMultiSource("komang", {
+        fetchImpl: async (url, options) => {
+            if (url.includes("youtube.com")) ytCalledDuringCooldown = true;
+            return scFallbackFetch(url, options);
+        }
+    });
+    assert.strictEqual(ytCalledDuringCooldown, false, "must skip YouTube search while YouTube IP cooldown is active");
+    assert.strictEqual(cooldownTrack.source, "SoundCloud");
+
+    cleanupMusicSourcesCache();
+    assert.strictEqual(isYouTubeOnCooldown(), false);
     console.log("Music sources (cookie-free) tests passed.");
 }
 
