@@ -269,6 +269,7 @@ function getQueue(guildId) {
     if (!queues.has(guildId)) {
         queues.set(guildId, {
             songs: [],
+            nowPlaying: null,
             player: null,
             connection: null,
             textChannel: null,
@@ -330,18 +331,27 @@ function runQueueResourceCleanup(queue) {
 
 // Embed untuk Now Playing - DENGAN SOURCE MUSIC
 function createNowPlayingEmbed(song) {
-    return new Discord.MessageEmbed()
+    const embed = new Discord.MessageEmbed()
         .setColor("#e91e63")
         .setTitle("🎵 Now Playing")
         .setDescription(`**[${song.title}](${song.url})**`)
         .setThumbnail(song.thumbnail)
         .addFields(
             { name: "👤 Channel", value: song.channel || "Unknown", inline: true },
-            { name: "⏱️ Duration", value: song.duration, inline: true },
+            { name: "⏱️ Duration", value: song.duration || "Unknown", inline: true },
             { name: "📻 Source", value: song.source || "Unknown", inline: true },
             { name: "🎧 Requested by", value: `<@${song.requestedBy}>`, inline: true }
         )
         .setFooter({ text: "Use r!musichelp untuk melihat semua commands" });
+
+    if (song.requestedTitle && song.requestedTitle.toLowerCase() !== String(song.title || "").toLowerCase()) {
+        const truncated = song.requestedTitle.length > 100
+            ? `${song.requestedTitle.slice(0, 97)}...`
+            : song.requestedTitle;
+        embed.addFields({ name: "🔎 Dari Link / Pencarian", value: truncated, inline: false });
+    }
+
+    return embed;
 }
 
 // Embed untuk Added to Queue
@@ -401,6 +411,7 @@ async function playSong(guildId, song) {
     
     if (!song) {
         queue.playing = false;
+        queue.nowPlaying = null;
         if (isStayActive(guildId)) {
             queues.delete(guildId);
             resumeStayAfterMusic(guildId);
@@ -455,10 +466,24 @@ async function playSong(guildId, song) {
         }
 
         queue.activeCleanup = resolved.cleanup;
-        const displaySong = {
-            ...song,
-            source: resolved.resolvedSource || song.source
-        };
+        const displaySong = resolved.isFallbackMatch
+            ? {
+                ...song,
+                title: resolved.resolvedTitle || song.title,
+                url: resolved.resolvedUrl || song.url,
+                duration: (resolved.resolvedDuration && resolved.resolvedDuration !== "Unknown")
+                    ? resolved.resolvedDuration
+                    : song.duration,
+                channel: resolved.resolvedChannel || song.channel,
+                thumbnail: song.thumbnail || resolved.resolvedThumbnail || "",
+                source: resolved.resolvedSource || song.source,
+                requestedTitle: song.title
+            }
+            : {
+                ...song,
+                source: resolved.resolvedSource || song.source
+            };
+        queue.nowPlaying = displaySong;
 
         resolved.resource.volume?.setVolume(queue.volume / 100);
         
@@ -486,7 +511,8 @@ async function playSong(guildId, song) {
 }
 
 // Search dan play - 100% BEBAS COOKIES (YouTube anonim -> SoundCloud -> Audius)
-async function searchAndPlay(message, query) {
+async function searchAndPlay(message, rawQuery) {
+    const query = String(rawQuery || "").trim().replace(/^<(https?:\/\/[^\s>]+)>$/i, "$1").trim();
     const queue = getQueue(message.guild.id);
     const voiceChannel = message.member.voice.channel;
     
@@ -961,6 +987,7 @@ async function handlePlayMusicCommand(message) {
         const queue = getQueue(message.guild.id);
         if (queue.connection) {
             queue.songs = [];
+            queue.nowPlaying = null;
             queue.playing = false;
             clearQueueIdleTimer(queue);
             runQueueResourceCleanup(queue);
@@ -996,7 +1023,7 @@ async function handlePlayMusicCommand(message) {
         if (!queue.songs.length || !queue.playing) {
             return message.reply("❌ Tidak ada musik yang sedang diputar!");
         }
-        message.reply({ embeds: [createNowPlayingEmbed(queue.songs[0])] });
+        message.reply({ embeds: [createNowPlayingEmbed(queue.nowPlaying || queue.songs[0])] });
         return true;
     }
     

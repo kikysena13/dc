@@ -49,11 +49,155 @@ function parseDurationTextToSeconds(text) {
 function cleanSearchTitle(rawTitle) {
     if (!rawTitle || typeof rawTitle !== "string") return "";
     return rawTitle
-        .replace(/\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?(?:\s*video)?|mv|visualizer|hd|4k)|lyrics?(?:\s*video)?|audio|mv|hd|4k(?:\s*remaster)?|remaster(?:ed)?|hq|full\s*song|explicit)[^\)\]]*[\)\]]/gi, "")
+        .replace(/\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?(?:\s*video)?|mv|visualizer|hd|4k)|lyrics?(?:\s*video)?|lirik(?:\s*lagu)?|audio|mv|hd|4k(?:\s*remaster)?|remaster(?:ed)?|hq|full\s*song|explicit)[^\)\]]*[\)\]]/gi, "")
+        .replace(/\s+\[[A-Za-z0-9]{1,4}\]\s*$/g, "")
         .replace(/\s+(?:official\s*(?:music\s*)?(?:video|audio|lyric(?:s)?(?:\s*video)?|mv)|lyric(?:s)?\s*official|official\s*lyric(?:s)?)\s*$/gi, "")
         .replace(/\s*\|.*$/g, "")
         .replace(/\s{2,}/g, " ")
         .trim();
+}
+
+// Clickbait/SEO filler words frequently found in YouTube compilation or lyric titles
+// that cause strict token-matching searches (SoundCloud/Audius) to return 0 results.
+const FALLBACK_NOISE_WORDS = new Set([
+    "lagu", "kumpulan", "kompilasi", "terpopuler", "terbaru", "terbaik", "terlengkap",
+    "lengkap", "populer", "terhits", "hits", "hit", "pilihan", "enak", "didengar",
+    "sepanjang", "masa", "era", "nostalgia", "lawas", "jadul", "viral", "tiktok",
+    "trending", "nonstop", "non", "stop", "lirik", "terjemahan", "versi", "mp3",
+    "gratis", "best", "top", "song", "songs", "track", "tracks", "playlist",
+    "collection", "compilation", "official", "video", "audio", "lyric", "lyrics",
+    "music", "mv", "hd", "4k", "hq", "remaster", "remastered", "explicit",
+    "visualizer", "audioonly", "channel", "subscribe", "youtube", "greatest",
+    "hour", "hours", "minute", "minutes", "feat", "ft", "featuring"
+]);
+
+function stripFallbackBracketsAndSymbols(text) {
+    return String(text || "")
+        // Keep CJK title brackets' inner text (e.g. YOASOBI「アイドル」 -> YOASOBI アイドル)
+        .replace(/[「」『』]/g, " ")
+        // Strip parenthetical / square / Japanese-square metadata tags like [OT], (Lirik Lagu), 【Official】
+        .replace(/[\(\[\{【][^)\]\}】]{0,60}[\)\]\}】]/g, " ")
+        // Strip hashtags
+        .replace(/#\S+/g, " ")
+        // Keep letters, numbers, spaces, apostrophes, ampersands, and hyphens inside words (e.g. Hati-Hati)
+        .replace(/[^\p{L}\p{N}\s'&-]/gu, " ")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+}
+
+function stripFallbackNoiseTokens(text) {
+    const tokens = stripFallbackBracketsAndSymbols(text)
+        .replace(/\s+-\s+/g, " ")
+        .replace(/(?:^|\s)-(?=\s|$)/g, " ")
+        .split(/\s+/)
+        .filter(Boolean);
+
+    const cleaned = [];
+    for (let i = 0; i < tokens.length; i++) {
+        const raw = tokens[i].replace(/^-+|-+$/g, "");
+        if (!raw) continue;
+        const lower = raw.toLowerCase();
+        // Drop standalone years (1950..2039) and decade tags (90an, 2000an, 80s, 2000s)
+        if (/^(?:19|20)\d{2}(?:an|s)?$/i.test(lower)) continue;
+        if (/^\d{2}0?(?:an|s)$/i.test(lower)) continue;
+        // Drop leading track count numbers like "26 Lagu ..." or "10+"
+        if (i === 0 && /^\d{1,3}$/.test(lower)) continue;
+        if (/^\d{1,3}\+$/.test(lower)) continue;
+        if (FALLBACK_NOISE_WORDS.has(lower)) continue;
+        cleaned.push(raw);
+    }
+
+    // Collapse duplicate multi-word phrases (e.g. "Sheila On 7 ... Sheila On 7") while keeping
+    // natural reduplications like "Hati-Hati" or "Bye Bye".
+    const deduped = [];
+    for (let i = 0; i < cleaned.length; i++) {
+        const prevSlice = deduped.map(w => w.toLowerCase()).join(" ");
+        const remainingTwo = cleaned.slice(i, i + 2).map(w => w.toLowerCase()).join(" ");
+        const remainingThree = cleaned.slice(i, i + 3).map(w => w.toLowerCase()).join(" ");
+        if (i + 3 <= cleaned.length && prevSlice.includes(remainingThree)) {
+            i += 2;
+            continue;
+        }
+        if (i + 2 <= cleaned.length && cleaned[i].toLowerCase() !== cleaned[i + 1].toLowerCase() && prevSlice.includes(remainingTwo)) {
+            i += 1;
+            continue;
+        }
+        deduped.push(cleaned[i]);
+    }
+
+    return deduped.join(" ").trim();
+}
+
+function buildFallbackSearchQueries(rawTitle, channel = "") {
+    const queries = [];
+    const add = (candidate) => {
+        const normalized = String(candidate || "").replace(/\s{2,}/g, " ").trim();
+        if (!normalized || normalized.length < 2) return;
+        const key = normalized.toLowerCase();
+        if (!queries.some(existing => existing.toLowerCase() === key)) {
+            queries.push(normalized);
+        }
+    };
+
+    // 1. Primary cleaned title (preserves real song titles like "Best Part" or "Hati-Hati di Jalan")
+    const primary = cleanSearchTitle(rawTitle || "");
+    add(primary);
+
+    const noBrackets = stripFallbackBracketsAndSymbols(primary);
+    const segments = noBrackets
+        .split(/\s*(?:\||\/\/|—|–|\s-\s)\s*/)
+        .map(segment => segment.trim())
+        .filter(Boolean);
+
+    // 2. Noise-stripped primary segment or full title (jumps straight past YouTube compilation SEO noise!)
+    if (segments.length >= 2) {
+        const cleanedSeg0 = stripFallbackNoiseTokens(segments[0]);
+        const cleanedSeg1 = stripFallbackNoiseTokens(segments[1]);
+        const seg0Words = cleanedSeg0.split(/\s+/).filter(Boolean).length;
+        const seg1Words = cleanedSeg1.split(/\s+/).filter(Boolean).length;
+
+        // For "Artist - Track" titles (both halves short), combine them cleanly first.
+        if (seg0Words > 0 && seg1Words > 0 && (seg0Words + seg1Words) <= 6) {
+            add(`${cleanedSeg0} ${cleanedSeg1}`);
+        }
+        add(cleanedSeg0);
+        add(cleanedSeg1);
+    }
+
+    const noiseStripped = stripFallbackNoiseTokens(noBrackets);
+    add(noiseStripped);
+
+    // 3. Compact core query (if still > 4 words, prefer non-abbreviated core words + "full album" if applicable)
+    const coreWords = noiseStripped.split(/\s+/).filter(Boolean);
+    if (coreWords.length > 4) {
+        const withoutFullAlbum = coreWords.filter(w => !/^(?:full|album)$/i.test(w));
+        const hasFullAlbum = withoutFullAlbum.length < coreWords.length;
+        const nonAbbrev = withoutFullAlbum.filter(w => !/^[A-Za-z]{1,3}\d+$/.test(w));
+        const baseWords = nonAbbrev.length >= 2 ? nonAbbrev : withoutFullAlbum;
+        if (hasFullAlbum) {
+            add(`${baseWords.slice(0, 4).join(" ")} full album`);
+        }
+        add(baseWords.slice(0, 4).join(" "));
+    }
+
+    // 4. Last-resort channel + short title (helps when video title omits artist name)
+    const cleanChannel = String(channel || "")
+        .replace(/\s*-\s*Topic$/i, "")
+        .replace(/VEVO$/i, "")
+        .trim();
+    if (
+        cleanChannel
+        && cleanChannel.length >= 2
+        && !/^(?:youtube|unknown|spotify|soundcloud|audius)$/i.test(cleanChannel)
+        && queries.length < 4
+    ) {
+        const shortBase = stripFallbackNoiseTokens(segments[0] || noBrackets);
+        if (shortBase && shortBase.split(/\s+/).length <= 3 && !shortBase.toLowerCase().includes(cleanChannel.toLowerCase())) {
+            add(`${cleanChannel} ${shortBase}`);
+        }
+    }
+
+    return queries.slice(0, 4);
 }
 
 function extractYouTubeVideoId(input) {
@@ -1121,15 +1265,27 @@ async function getSpotifyOEmbedTitle(spotifyUrl, fetchImpl = fetch) {
 
 // ===== UNIFIED MULTI-SOURCE SEARCH & FAST VERIFIED STREAM RESOLVER =====
 
+async function searchSoundCloudWithFallbackQueries(queries, options = {}) {
+    const list = Array.isArray(queries) ? queries.filter(Boolean) : [];
+    for (let i = 0; i < list.length; i++) {
+        const tracks = await searchSoundCloudAnonymous(list[i], options);
+        if (tracks.length > 0) {
+            return { tracks, matchedQuery: list[i], triedCount: i + 1 };
+        }
+    }
+    return { tracks: [], matchedQuery: null, triedCount: list.length };
+}
+
 async function searchTrackMultiSource(query, options = {}) {
     const fetchImpl = options.fetchImpl || fetch;
+    const fallbackQueries = buildFallbackSearchQueries(query);
 
     // If YouTube streaming is already known to be IP-blocked on this host,
     // search SoundCloud directly so the song plays in ~1-2s instead of waiting on YouTube!
     if (isYouTubeOnCooldown()) {
-        const scFast = await searchSoundCloudAnonymous(query, { limit: 1, fetchImpl });
-        if (scFast.length > 0) {
-            return scFast[0];
+        const scFast = await searchSoundCloudWithFallbackQueries(fallbackQueries, { limit: 1, fetchImpl });
+        if (scFast.tracks.length > 0) {
+            return scFast.tracks[0];
         }
     }
 
@@ -1138,14 +1294,16 @@ async function searchTrackMultiSource(query, options = {}) {
         return ytResults[0];
     }
 
-    const scResults = await searchSoundCloudAnonymous(query, { limit: 1, fetchImpl });
-    if (scResults.length > 0) {
-        return scResults[0];
+    const scResults = await searchSoundCloudWithFallbackQueries(fallbackQueries, { limit: 1, fetchImpl });
+    if (scResults.tracks.length > 0) {
+        return scResults.tracks[0];
     }
 
-    const audiusResults = await searchAudiusAnonymous(query, { limit: 1, fetchImpl });
-    if (audiusResults.length > 0) {
-        return audiusResults[0];
+    for (const candidateQuery of fallbackQueries.slice(0, 3)) {
+        const audiusResults = await searchAudiusAnonymous(candidateQuery, { limit: 1, fetchImpl });
+        if (audiusResults.length > 0) {
+            return audiusResults[0];
+        }
     }
 
     return null;
@@ -1166,7 +1324,8 @@ async function tryBuildResource(streamUrl, createResource, resourceOptions) {
 async function resolvePlayableResource(song, options = {}) {
     const fetchImpl = options.fetchImpl || fetch;
     const createResource = options.createFfmpegResource || createFfmpegAudioResource;
-    const fallbackQuery = cleanSearchTitle(song.searchQuery || song.title || "");
+    const fallbackQueries = buildFallbackSearchQueries(song.searchQuery || song.title || "", song.channel || "");
+    const primaryFallbackQuery = fallbackQueries[0] || "";
 
     // A. Direct audio URL
     if (song.source === "Direct" || isDirectAudioUrl(song.url)) {
@@ -1182,7 +1341,7 @@ async function resolvePlayableResource(song, options = {}) {
     }
 
     // B. SoundCloud track directly (fastest path on cloud hosts!)
-    if (song.source === "SoundCloud") {
+    if (song.source === "SoundCloud" || isSoundCloudUrl(song.url)) {
         const scCandidates = await resolveSoundCloudStreamCandidates(song, fetchImpl);
         for (const media of scCandidates) {
             const built = await tryBuildResource(media.url, createResource, { fetchImpl, isHls: media.isHls });
@@ -1191,14 +1350,17 @@ async function resolvePlayableResource(song, options = {}) {
                     ...built,
                     resolvedSource: "SoundCloud",
                     resolvedTitle: song.title,
-                    resolvedUrl: song.url
+                    resolvedUrl: song.url,
+                    resolvedDuration: song.duration,
+                    resolvedChannel: song.channel,
+                    resolvedThumbnail: song.thumbnail
                 };
             }
         }
     }
 
     // C. Audius track directly
-    if (song.source === "Audius") {
+    if (song.source === "Audius" || song.audiusTrackId) {
         const audiusUrl = await resolveAudiusStreamUrl(song, fetchImpl);
         if (audiusUrl) {
             const built = await tryBuildResource(audiusUrl, createResource, { fetchImpl, isHls: false });
@@ -1207,18 +1369,22 @@ async function resolvePlayableResource(song, options = {}) {
                     ...built,
                     resolvedSource: "Audius",
                     resolvedTitle: song.title,
-                    resolvedUrl: song.url
+                    resolvedUrl: song.url,
+                    resolvedDuration: song.duration,
+                    resolvedChannel: song.channel,
+                    resolvedThumbnail: song.thumbnail
                 };
             }
         }
     }
 
-    // D. YouTube anonymous first — pre-fetch SoundCloud fallback IN PARALLEL so if YouTube
-    // is blocked on this server IP, fallback takes 0 extra search time!
+    // D. YouTube anonymous first — pre-fetch SoundCloud fallback (with progressive query
+    // simplification for long/noisy YouTube titles) IN PARALLEL so fallback adds 0 extra search time!
     const videoId = song.videoId || extractYouTubeVideoId(song.url);
-    const scFallbackPromise = (fallbackQuery && song.source !== "SoundCloud")
-        ? searchSoundCloudAnonymous(fallbackQuery, { limit: 3, fetchImpl }).catch(() => [])
-        : Promise.resolve([]);
+    const canFallbackToSoundCloud = fallbackQueries.length > 0 && song.source !== "SoundCloud" && !isSoundCloudUrl(song.url);
+    const scFallbackPromise = canFallbackToSoundCloud
+        ? searchSoundCloudWithFallbackQueries(fallbackQueries, { limit: 3, fetchImpl }).catch(() => ({ tracks: [], matchedQuery: null, triedCount: 0 }))
+        : Promise.resolve({ tracks: [], matchedQuery: null, triedCount: 0 });
 
     if (videoId && !isYouTubeOnCooldown()) {
         const ytStream = await resolveYouTubeStreamUrlAnonymous(videoId, fetchImpl);
@@ -1272,40 +1438,77 @@ async function resolvePlayableResource(song, options = {}) {
         }
     }
 
-    // E. Instant SoundCloud fallback (already fetched in parallel!)
-    if (fallbackQuery && song.source !== "SoundCloud") {
-        const scTracks = await scFallbackPromise;
-        for (const candidate of scTracks) {
-            const mediaList = await resolveSoundCloudStreamCandidates(candidate, fetchImpl);
-            for (const media of mediaList) {
-                const built = await tryBuildResource(media.url, createResource, { fetchImpl, isHls: media.isHls });
-                if (built) {
-                    return {
-                        ...built,
-                        resolvedSource: "SoundCloud (Auto-Fallback)",
-                        resolvedTitle: candidate.title,
-                        resolvedUrl: candidate.url
-                    };
+    // E. Instant SoundCloud fallback (with progressive relaxed queries if exact YouTube title had 0 hits!)
+    if (canFallbackToSoundCloud) {
+        const scSearch = await scFallbackPromise;
+        const candidateBatches = [];
+        if (scSearch.tracks.length > 0) {
+            candidateBatches.push({ tracks: scSearch.tracks, matchedQuery: scSearch.matchedQuery });
+        }
+
+        const tryCandidates = async (tracks, matchedQuery) => {
+            for (const candidate of tracks) {
+                const mediaList = await resolveSoundCloudStreamCandidates(candidate, fetchImpl);
+                for (const media of mediaList) {
+                    const built = await tryBuildResource(media.url, createResource, { fetchImpl, isHls: media.isHls });
+                    if (built) {
+                        if (matchedQuery && matchedQuery !== primaryFallbackQuery) {
+                            console.log(`[Music] SoundCloud fallback matched simplified query "${matchedQuery}" -> "${candidate.title}"`);
+                        }
+                        return {
+                            ...built,
+                            resolvedSource: "SoundCloud (Auto-Fallback)",
+                            resolvedTitle: candidate.title,
+                            resolvedUrl: candidate.url,
+                            resolvedDuration: candidate.duration,
+                            resolvedChannel: candidate.channel,
+                            resolvedThumbnail: candidate.thumbnail,
+                            matchedFallbackQuery: matchedQuery,
+                            isFallbackMatch: true
+                        };
+                    }
                 }
+            }
+            return null;
+        };
+
+        for (const batch of candidateBatches) {
+            const resolved = await tryCandidates(batch.tracks, batch.matchedQuery);
+            if (resolved) return resolved;
+        }
+
+        // If the first matched query's candidates failed to stream, try remaining simplified queries.
+        for (const extraQuery of fallbackQueries.slice(scSearch.triedCount)) {
+            const extraTracks = await searchSoundCloudAnonymous(extraQuery, { limit: 3, fetchImpl });
+            if (extraTracks.length > 0) {
+                const resolved = await tryCandidates(extraTracks, extraQuery);
+                if (resolved) return resolved;
             }
         }
     }
 
-    // F. Automatic cookie-free fallback to Audius Open API
-    if (fallbackQuery && song.source !== "Audius") {
-        console.log(`[Music] Falling back to Audius Open API for "${fallbackQuery}"...`);
-        const audiusCandidates = await searchAudiusAnonymous(fallbackQuery, { limit: 3, fetchImpl });
-        for (const candidate of audiusCandidates) {
-            const audiusStreamUrl = await resolveAudiusStreamUrl(candidate, fetchImpl);
-            if (audiusStreamUrl) {
-                const built = await tryBuildResource(audiusStreamUrl, createResource, { fetchImpl, isHls: false });
-                if (built) {
-                    return {
-                        ...built,
-                        resolvedSource: "Audius (Auto-Fallback)",
-                        resolvedTitle: candidate.title,
-                        resolvedUrl: candidate.url
-                    };
+    // F. Automatic cookie-free fallback to Audius Open API (also using progressive simplified queries)
+    if (fallbackQueries.length > 0 && song.source !== "Audius") {
+        for (const audiusQuery of fallbackQueries.slice(0, 3)) {
+            console.log(`[Music] Falling back to Audius Open API for "${audiusQuery}"...`);
+            const audiusCandidates = await searchAudiusAnonymous(audiusQuery, { limit: 3, fetchImpl });
+            for (const candidate of audiusCandidates) {
+                const audiusStreamUrl = await resolveAudiusStreamUrl(candidate, fetchImpl);
+                if (audiusStreamUrl) {
+                    const built = await tryBuildResource(audiusStreamUrl, createResource, { fetchImpl, isHls: false });
+                    if (built) {
+                        return {
+                            ...built,
+                            resolvedSource: "Audius (Auto-Fallback)",
+                            resolvedTitle: candidate.title,
+                            resolvedUrl: candidate.url,
+                            resolvedDuration: candidate.duration,
+                            resolvedChannel: candidate.channel,
+                            resolvedThumbnail: candidate.thumbnail,
+                            matchedFallbackQuery: audiusQuery,
+                            isFallbackMatch: true
+                        };
+                    }
                 }
             }
         }
@@ -1335,6 +1538,7 @@ module.exports = {
     formatDuration,
     parseDurationTextToSeconds,
     cleanSearchTitle,
+    buildFallbackSearchQueries,
     extractYouTubeVideoId,
     extractYouTubePlaylistId,
     isSoundCloudUrl,
@@ -1354,6 +1558,7 @@ module.exports = {
     getSoundCloudClientId,
     rankSoundCloudTranscodings,
     searchSoundCloudAnonymous,
+    searchSoundCloudWithFallbackQueries,
     resolveSoundCloudUrl,
     resolveSoundCloudStreamCandidates,
     resolveSoundCloudStreamUrl,

@@ -18,6 +18,7 @@ const {
     formatDuration,
     parseDurationTextToSeconds,
     cleanSearchTitle,
+    buildFallbackSearchQueries,
     extractYouTubeVideoId,
     extractYouTubePlaylistId,
     isSoundCloudUrl,
@@ -305,6 +306,99 @@ async function run() {
 
     cleanupMusicSourcesCache();
     assert.strictEqual(isYouTubeOnCooldown(), false);
+
+    // 11. Progressive fallback search queries for noisy YouTube compilation / lyric / CJK titles
+    const so7Queries = buildFallbackSearchQueries(
+        "26 Lagu SO7 FULL ALBUM Sheila On 7 TERPOPULER 2024 - BEST SONG SHEILA ON 7 ERA 2000an [OT]",
+        "lastsomnio."
+    );
+    assert.ok(so7Queries.length >= 2 && so7Queries.length <= 4, `expected 2-4 queries, got ${JSON.stringify(so7Queries)}`);
+    assert.ok(
+        so7Queries.some(q => /sheila on 7/i.test(q) && !/terpopuler|2024|2000an|\[ot\]/i.test(q)),
+        `should generate noise-stripped Sheila On 7 fallback query, got ${JSON.stringify(so7Queries)}`
+    );
+
+    // Indonesian hyphenated reduplication ("Hati-Hati") must stay intact
+    const tulusQueries = buildFallbackSearchQueries("Tulus - Hati-Hati di Jalan (Lirik Lagu) Terbaru 2022", "LirikChannel");
+    assert.ok(
+        tulusQueries.every(q => !/(?:^|\s)Hati di Jalan\b/i.test(q)),
+        `must not strip reduplicated hyphenated word Hati-Hati: ${JSON.stringify(tulusQueries)}`
+    );
+    assert.ok(
+        tulusQueries.includes("Tulus Hati-Hati di Jalan"),
+        `should produce clean "Tulus Hati-Hati di Jalan" fallback query: ${JSON.stringify(tulusQueries)}`
+    );
+
+    // CJK title corner brackets 「...」 must keep inner text
+    const cjkQueries = buildFallbackSearchQueries("YOASOBI「アイドル」 Official Music Video", "Ayase / YOASOBI");
+    assert.ok(
+        cjkQueries.some(q => q.includes("アイドル")),
+        `must preserve CJK title inside 「」 brackets: ${JSON.stringify(cjkQueries)}`
+    );
+
+    // 12. Multi-stage SoundCloud fallback succeeds when full YouTube title returns 0 results
+    cleanupMusicSourcesCache();
+    markYouTubeBlocked();
+    const queriedTerms = [];
+    const multiQueryScFetch = async (url, options) => {
+        assertAnonymousHeaders(options);
+        if (url === "https://soundcloud.com") {
+            return makeTextResponse('<script src="https://a-v2.sndcdn.com/assets/app-999.js"></script>');
+        }
+        if (url === "https://a-v2.sndcdn.com/assets/app-999.js") {
+            return makeTextResponse('var cfg={client_id:"ZxCvBnMaSdFgHjKlQwErTyUiOp1234"};');
+        }
+        if (url.includes("api-v2.soundcloud.com/search/tracks")) {
+            const parsedUrl = new URL(url);
+            const q = parsedUrl.searchParams.get("q") || "";
+            queriedTerms.push(q);
+            // Simulate SoundCloud returning 0 results for the noisy full title,
+            // and returning a full album once the query is cleaned/simplified.
+            if (/terpopuler|2024|2000an/i.test(q)) {
+                return makeJsonResponse({ collection: [] });
+            }
+            return makeJsonResponse({
+                collection: [{
+                    title: "Sheila On Seven - Full Album",
+                    permalink_url: "https://soundcloud.com/diva/sheila-on-seven-full-album",
+                    duration: 5154000,
+                    streamable: true,
+                    policy: "ALLOW",
+                    user: { username: "Diva Kartika" },
+                    media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/so7-full", format: { protocol: "progressive" } }] }
+                }]
+            });
+        }
+        if (url.startsWith("https://api-v2.soundcloud.com/media/so7-full")) {
+            return makeJsonResponse({ url: "https://cf-media.sndcdn.com/so7-full.mp3" });
+        }
+        return makeJsonResponse({}, 404);
+    };
+
+    const resolvedCompilation = await resolvePlayableResource(
+        {
+            title: "26 Lagu SO7 FULL ALBUM Sheila On 7 TERPOPULER 2024 - BEST SONG SHEILA ON 7 ERA 2000an [OT]",
+            url: "https://www.youtube.com/watch?v=9SxFm56aqGw",
+            videoId: "9SxFm56aqGw",
+            duration: "Unknown",
+            channel: "lastsomnio.",
+            source: "YouTube",
+            searchQuery: cleanSearchTitle("26 Lagu SO7 FULL ALBUM Sheila On 7 TERPOPULER 2024 - BEST SONG SHEILA ON 7 ERA 2000an [OT]")
+        },
+        {
+            fetchImpl: multiQueryScFetch,
+            createFfmpegResource: fakeCreateFfmpeg,
+            tryPlayDl: false
+        }
+    );
+    assert.ok(resolvedCompilation, "should resolve YouTube compilation via simplified SoundCloud fallback query");
+    assert.strictEqual(resolvedCompilation.resolvedSource, "SoundCloud (Auto-Fallback)");
+    assert.strictEqual(resolvedCompilation.resolvedTitle, "Sheila On Seven - Full Album");
+    assert.strictEqual(resolvedCompilation.resolvedDuration, "1:25:54");
+    assert.strictEqual(resolvedCompilation.isFallbackMatch, true);
+    assert.ok(queriedTerms.length >= 2, `should retry simplified query after 0 results, queried: ${JSON.stringify(queriedTerms)}`);
+
+    cleanupMusicSourcesCache();
     console.log("Music sources (cookie-free) tests passed.");
 }
 
