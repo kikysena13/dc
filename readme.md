@@ -43,7 +43,7 @@ Bot Discord untuk komunitas dengan fitur musik, AI chat, leaderboard aktivitas d
 
 | Command | Fungsi |
 |---|---|
-| `!play <judul atau URL>`, `!p <judul atau URL>` | Memutar lagu dari pencarian, YouTube, Spotify, atau playlist. |
+| `!play <judul atau URL>`, `!p <judul atau URL>` | Cari lagu langsung atau putar link YouTube, SoundCloud, Spotify, playlist, atau audio langsung (100% bebas cookies; YouTube anonim dulu lalu auto-fallback ke SoundCloud & Audius). |
 | `!pause`, `!resume` | Menjeda atau melanjutkan musik. |
 | `!skip`, `!s` | Melewati lagu yang sedang diputar. |
 | `!stop` | Menghentikan musik dan menghapus antrean. |

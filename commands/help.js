@@ -12,7 +12,7 @@ const HELP_PAGES = [
 	{
 		title: "🎵 Musik",
 		description: [
-			"`!play <judul/url>` / `!p <judul/url>` — Putar lagu, YouTube/Spotify, atau playlist.",
+			"`!play <judul/url>` / `!p <judul/url>` — Cari lagu langsung atau putar link YouTube, SoundCloud, Audius, dan Spotify (100% tanpa cookies/akun pribadi).",
 			"`!pause`, `!resume`, `!skip` / `!s`, `!stop` — Kontrol playback.",
 			"`!queue` / `!q`, `!nowplaying` / `!np` — Lihat queue atau lagu aktif.",
 			"`!loop`, `!loopqueue` / `!lq` — Atur loop lagu atau seluruh queue.",

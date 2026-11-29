@@ -19,6 +19,21 @@ const {
     pauseStayForMusic,
     resumeStayAfterMusic
 } = require("./stay");
+const {
+    formatDuration,
+    cleanSearchTitle,
+    extractYouTubeVideoId,
+    extractYouTubePlaylistId,
+    isSoundCloudUrl,
+    isDirectAudioUrl,
+    getYouTubeVideoMetadata,
+    getYouTubePlaylistTracks,
+    resolveSoundCloudUrl,
+    getSpotifyOEmbedTitle,
+    searchTrackMultiSource,
+    resolvePlayableResource,
+    cleanupMusicSourcesCache
+} = require("./musicSources");
 
 // Track connections that already have music lifecycle listeners attached so
 // reusing a long-lived 24/7 stay connection never leaks duplicate listeners.
@@ -232,29 +247,22 @@ async function searchSpotify(query) {
     }
 }
 
-// Try to get YouTube stream dari Spotify track info - IMPROVED
-async function getYouTubeStreamForSpotify(trackTitle) {
+// Search stream for Spotify track via cookie-free multi-source search
+async function getAudioTrackForTitle(trackTitle) {
     try {
-        console.log(`🔍 Searching YouTube for: ${trackTitle}`);
-        const searched = await play.search(trackTitle, { limit: 1 });
-        
-        if (!searched || searched.length === 0) {
-            console.log(`❌ No YouTube results found for: ${trackTitle}`);
+        console.log(`🔍 Resolving audio for Spotify track: ${trackTitle}`);
+        const found = await searchTrackMultiSource(trackTitle);
+        if (!found) {
+            console.log(`❌ No playable track found for: ${trackTitle}`);
             return null;
         }
-        
-        const video = searched[0];
-        console.log(`✅ Found: ${video.title} | URL: ${video.url}`);
-        
-        return {
-            youtubeUrl: video.url,
-            youtubeTitle: video.title
-        };
+        return found;
     } catch (error) {
-        console.error("Error finding YouTube stream for Spotify track:", error.message);
+        console.error("Error finding audio track for Spotify title:", error.message);
         return null;
     }
 }
+
 function getQueue(guildId) {
     if (!queues.has(guildId)) {
         queues.set(guildId, {
@@ -262,6 +270,7 @@ function getQueue(guildId) {
             player: null,
             connection: null,
             textChannel: null,
+            activeCleanup: null,
             playing: false,
             loop: false,
             loopQueue: false,
@@ -271,12 +280,15 @@ function getQueue(guildId) {
     return queues.get(guildId);
 }
 
-// Format durasi ke mm:ss
-function formatDuration(seconds) {
-    if (!seconds || isNaN(seconds)) return "Unknown";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
+function runQueueResourceCleanup(queue) {
+    if (!queue || typeof queue.activeCleanup !== "function") return;
+    const cleanup = queue.activeCleanup;
+    queue.activeCleanup = null;
+    try {
+        cleanup();
+    } catch (error) {
+        // Ignore stream/ffmpeg cleanup errors.
+    }
 }
 
 // Embed untuk Now Playing - DENGAN SOURCE MUSIC
@@ -344,9 +356,10 @@ function createQueueEmbed(queue, page = 0) {
     return embed;
 }
 
-// Play song - DENGAN BETTER ERROR HANDLING & ALTERNATIF METHODS
+// Play song - COOKIE-FREE MULTI-SOURCE (YouTube anonymous -> SoundCloud -> Audius)
 async function playSong(guildId, song) {
     const queue = getQueue(guildId);
+    runQueueResourceCleanup(queue);
     
     if (!song) {
         if (isStayActive(guildId)) {
@@ -363,7 +376,7 @@ async function playSong(guildId, song) {
     
     try {
         // Validasi URL
-        if (!song.url) {
+        if (!song.url && !song.searchQuery) {
             console.error("Song URL is missing:", song.title);
             if (queue.textChannel) {
                 await queue.textChannel.send(`❌ Error: URL untuk lagu "${song.title}" tidak ada!`).catch(() => {});
@@ -373,48 +386,20 @@ async function playSong(guildId, song) {
                 playSong(guildId, queue.songs[0]);
             } else {
                 queue.playing = false;
+                playSong(guildId, null);
             }
             return;
         }
 
         console.log(`▶️ Playing: ${song.title} | URL: ${song.url} | Source: ${song.source}`);
-        
-        // Try multiple methods to get stream
-        let stream = null;
-        let lastError = null;
-        
-        // Method 1: Try play.stream() dengan discordPlayerCompatibility
-        try {
-            console.log(`📡 Method 1: Trying play.stream()...`);
-            stream = await play.stream(song.url, {
-                discordPlayerCompatibility: true,
-                quality: 2
-            });
-            console.log(`✅ Method 1 successful`);
-        } catch (error1) {
-            console.log(`❌ Method 1 failed: ${error1.message}`);
-            lastError = error1;
-            
-            // Method 2: Try play.download()
-            try {
-                console.log(`📡 Method 2: Trying play.download()...`);
-                stream = await play.download(song.url);
-                console.log(`✅ Method 2 successful`);
-            } catch (error2) {
-                console.log(`❌ Method 2 failed: ${error2.message}`);
-                lastError = error2;
-            }
-        }
-        
-        if (!stream || !stream.stream) {
-            console.error("Failed to get stream with all methods:", lastError?.message);
-            
-            // Fallback: Skip to next song
-            console.log("Stream unavailable, skipping to next song...");
+
+        const resolved = await resolvePlayableResource(song);
+        if (!resolved || !resolved.resource) {
+            console.error("Failed to get audio stream from all cookie-free sources:", song.title);
             if (queue.textChannel) {
-                await queue.textChannel.send(`⚠️ Tidak bisa play "${song.title}". Melanjutkan ke lagu berikutnya...`).catch(() => {});
+                await queue.textChannel.send(`⚠️ Tidak bisa memutar "${song.title}" dari YouTube, SoundCloud, maupun Audius. Melanjutkan ke lagu berikutnya...`).catch(() => {});
             }
-            
+
             queue.songs.shift();
             if (queue.songs.length > 0) {
                 playSong(guildId, queue.songs[0]);
@@ -423,25 +408,28 @@ async function playSong(guildId, song) {
                 if (queue.textChannel) {
                     await queue.textChannel.send("✅ Queue habis!").catch(() => {});
                 }
+                playSong(guildId, null);
             }
             return;
         }
+
+        queue.activeCleanup = resolved.cleanup;
+        const displaySong = {
+            ...song,
+            source: resolved.resolvedSource || song.source
+        };
+
+        resolved.resource.volume?.setVolume(queue.volume / 100);
         
-        const resource = createAudioResource(stream.stream, {
-            inputType: stream.type,
-            inlineVolume: true
-        });
-        
-        resource.volume?.setVolume(queue.volume / 100);
-        
-        queue.player.play(resource);
+        queue.player.play(resolved.resource);
         queue.playing = true;
         
         if (queue.textChannel) {
-            await queue.textChannel.send({ embeds: [createNowPlayingEmbed(song)] }).catch(() => {});
+            await queue.textChannel.send({ embeds: [createNowPlayingEmbed(displaySong)] }).catch(() => {});
         }
         
     } catch (error) {
+        runQueueResourceCleanup(queue);
         console.error("Error playing song:", error.message);
         if (queue.textChannel) {
             await queue.textChannel.send(`❌ Error playing: ${song.title}\n(${error.message})`).catch(() => {});
@@ -451,11 +439,12 @@ async function playSong(guildId, song) {
             playSong(guildId, queue.songs[0]);
         } else {
             queue.playing = false;
+            playSong(guildId, null);
         }
     }
 }
 
-// Search dan play - DIPERBARUI DENGAN SPOTIFY SUPPORT
+// Search dan play - 100% BEBAS COOKIES (YouTube anonim -> SoundCloud -> Audius)
 async function searchAndPlay(message, query) {
     const queue = getQueue(message.guild.id);
     const voiceChannel = message.member.voice.channel;
@@ -480,54 +469,66 @@ async function searchAndPlay(message, query) {
     const loadingMsg = await message.reply("🔍 Mencari musik...");
     
     try {
-        let songInfo;
-        
-        // ===== CEK SPOTIFY URL/QUERY =====
+        let songInfo = null;
+        const youtubeVideoId = extractYouTubeVideoId(query);
+        const youtubePlaylistId = extractYouTubePlaylistId(query);
+
+        // ===== 1. SPOTIFY LINK / URI =====
         if (isSpotifyUrl(query)) {
             const parsed = parseSpotifyUrl(query);
             
             if (parsed && parsed.type === 'track') {
-                // Spotify track
-                const spotifyInfo = await getSpotifyTrackInfo(parsed.id);
+                let spotifyInfo = await getSpotifyTrackInfo(parsed.id);
                 if (!spotifyInfo) {
-                    return loadingMsg.edit("❌ Gagal mendapatkan info dari Spotify. Cek Spotify credentials Anda!");
+                    const oembed = await getSpotifyOEmbedTitle(`https://open.spotify.com/track/${parsed.id}`);
+                    if (oembed) {
+                        spotifyInfo = {
+                            title: oembed.title,
+                            artist: "Spotify",
+                            duration: 0,
+                            url: `https://open.spotify.com/track/${parsed.id}`,
+                            thumbnail: oembed.thumbnail,
+                            channel: "Spotify"
+                        };
+                    }
+                }
+                if (!spotifyInfo) {
+                    return loadingMsg.edit("❌ Gagal mendapatkan info dari link Spotify tersebut. Coba ketik judul lagunya langsung!");
                 }
                 
-                // Cari YouTube stream untuk track Spotify ini
-                const youtubeInfo = await getYouTubeStreamForSpotify(spotifyInfo.title);
-                if (!youtubeInfo) {
-                    return loadingMsg.edit("❌ Tidak dapat menemukan stream untuk track ini. Coba cari yang lain!");
+                const resolvedTrack = await getAudioTrackForTitle(spotifyInfo.title);
+                if (!resolvedTrack) {
+                    return loadingMsg.edit("❌ Tidak dapat menemukan audio untuk lagu Spotify tersebut.");
                 }
                 
                 songInfo = {
+                    ...resolvedTrack,
                     title: spotifyInfo.title,
-                    url: youtubeInfo.youtubeUrl,
-                    duration: formatDuration(spotifyInfo.duration),
-                    thumbnail: spotifyInfo.thumbnail,
-                    channel: spotifyInfo.channel,
+                    duration: spotifyInfo.duration ? formatDuration(spotifyInfo.duration) : resolvedTrack.duration,
+                    thumbnail: spotifyInfo.thumbnail || resolvedTrack.thumbnail,
+                    channel: spotifyInfo.channel || resolvedTrack.channel,
                     requestedBy: message.author.id,
-                    source: "Spotify"
+                    searchQuery: spotifyInfo.title
                 };
                 
             } else if (parsed && parsed.type === 'playlist') {
-                // Spotify playlist
                 const playlistInfo = await getSpotifyPlaylistInfo(parsed.id);
                 if (!playlistInfo) {
-                    return loadingMsg.edit("❌ Gagal mendapatkan playlist dari Spotify!");
+                    return loadingMsg.edit("❌ Gagal membaca playlist Spotify (butuh Spotify Client Credentials di Railway, atau ketik judul lagunya langsung).");
                 }
                 
                 let addedCount = 0;
                 for (const track of playlistInfo.tracks) {
-                    const youtubeInfo = await getYouTubeStreamForSpotify(track.title);
-                    if (youtubeInfo) {
+                    const resolvedTrack = await getAudioTrackForTitle(track.title);
+                    if (resolvedTrack) {
                         queue.songs.push({
+                            ...resolvedTrack,
                             title: track.title,
-                            url: youtubeInfo.youtubeUrl,
-                            duration: formatDuration(track.duration),
-                            thumbnail: track.thumbnail,
-                            channel: track.channel,
+                            duration: track.duration ? formatDuration(track.duration) : resolvedTrack.duration,
+                            thumbnail: track.thumbnail || resolvedTrack.thumbnail,
+                            channel: track.channel || resolvedTrack.channel,
                             requestedBy: message.author.id,
-                            source: "Spotify"
+                            searchQuery: track.title
                         });
                         addedCount++;
                     }
@@ -535,7 +536,7 @@ async function searchAndPlay(message, query) {
                 
                 await loadingMsg.edit(`✅ Added **${addedCount}** lagu dari playlist Spotify **${playlistInfo.name}**`);
                 
-                if (!queue.playing) {
+                if (!queue.playing && queue.songs.length > 0) {
                     try {
                         await setupConnection(message, voiceChannel);
                         playSong(message.guild.id, queue.songs[0]);
@@ -547,37 +548,94 @@ async function searchAndPlay(message, query) {
                 return;
             }
             
-        } else if (play.yt_validate(query) === "video") {
-            // YouTube URL
-            const info = await play.video_info(query);
+        // ===== 2. SOUNDCLOUD LINK =====
+        } else if (isSoundCloudUrl(query)) {
+            const resolved = await resolveSoundCloudUrl(query);
+            if (!resolved) {
+                return loadingMsg.edit("❌ Gagal mengambil lagu/playlist dari link SoundCloud tersebut.");
+            }
+            if (resolved.type === "playlist") {
+                for (const track of resolved.tracks) {
+                    queue.songs.push({ ...track, requestedBy: message.author.id });
+                }
+                await loadingMsg.edit(`✅ Added **${resolved.tracks.length}** lagu dari SoundCloud playlist **${resolved.name}**`);
+                if (!queue.playing && queue.songs.length > 0) {
+                    try {
+                        await setupConnection(message, voiceChannel);
+                        playSong(message.guild.id, queue.songs[0]);
+                    } catch (err) {
+                        console.error("Playlist connection error:", err.message);
+                        await message.channel.send(`❌ Gagal connect ke voice: ${err.message}`).catch(() => {});
+                    }
+                }
+                return;
+            }
+            songInfo = { ...resolved.track, requestedBy: message.author.id };
+
+        // ===== 3. DIRECT AUDIO URL =====
+        } else if (isDirectAudioUrl(query)) {
+            const fileName = query.split("/").pop()?.split("?")[0] || "Direct Audio";
             songInfo = {
-                title: info.video_details.title,
-                url: info.video_details.url,
-                duration: formatDuration(info.video_details.durationInSec),
-                thumbnail: info.video_details.thumbnails[0]?.url || "",
-                channel: info.video_details.channel?.name || "Unknown",
+                title: decodeURIComponent(fileName),
+                url: query,
+                duration: "Unknown",
+                thumbnail: "",
+                channel: "Direct Stream",
                 requestedBy: message.author.id,
-                source: "YouTube"
+                source: "Direct",
+                searchQuery: ""
             };
-            
-        } else if (play.yt_validate(query) === "playlist") {
-            // YouTube playlist
-            const playlist = await play.playlist_info(query, { incomplete: true });
-            const videos = await playlist.all_videos();
-            
-            for (const video of videos) {
-                queue.songs.push({
-                    title: video.title,
-                    url: video.url,
-                    duration: formatDuration(video.durationInSec),
-                    thumbnail: video.thumbnails[0]?.url || "",
-                    channel: video.channel?.name || "Unknown",
+
+        // ===== 4. YOUTUBE VIDEO URL =====
+        } else if (youtubeVideoId) {
+            const meta = await getYouTubeVideoMetadata(youtubeVideoId);
+            if (meta) {
+                songInfo = { ...meta, requestedBy: message.author.id };
+            } else {
+                const info = await play.video_info(query);
+                songInfo = {
+                    title: info.video_details.title,
+                    url: info.video_details.url,
+                    videoId: youtubeVideoId,
+                    duration: formatDuration(info.video_details.durationInSec),
+                    thumbnail: info.video_details.thumbnails[0]?.url || "",
+                    channel: info.video_details.channel?.name || "Unknown",
                     requestedBy: message.author.id,
-                    source: "YouTube"
-                });
+                    source: "YouTube",
+                    searchQuery: cleanSearchTitle(info.video_details.title)
+                };
             }
             
-            await loadingMsg.edit(`✅ Added **${videos.length}** songs from playlist **${playlist.title}**`);
+        // ===== 5. YOUTUBE PLAYLIST URL =====
+        } else if (youtubePlaylistId) {
+            let playlistData = await getYouTubePlaylistTracks(youtubePlaylistId);
+            if (!playlistData || playlistData.tracks.length === 0) {
+                const playlist = await play.playlist_info(query, { incomplete: true });
+                const videos = await playlist.all_videos();
+                playlistData = {
+                    title: playlist.title,
+                    tracks: videos.map(video => ({
+                        title: video.title,
+                        url: video.url,
+                        videoId: extractYouTubeVideoId(video.url),
+                        duration: formatDuration(video.durationInSec),
+                        thumbnail: video.thumbnails[0]?.url || "",
+                        channel: video.channel?.name || "Unknown",
+                        source: "YouTube",
+                        searchQuery: cleanSearchTitle(video.title)
+                    }))
+                };
+            }
+
+            if (!playlistData.tracks.length) {
+                return loadingMsg.edit("❌ Playlist YouTube kosong atau tidak bisa dibaca.");
+            }
+            
+            for (const track of playlistData.tracks) {
+                queue.songs.push({ ...track, requestedBy: message.author.id });
+            }
+            
+            await loadingMsg.edit(`✅ Added **${playlistData.tracks.length}** songs from playlist **${playlistData.title}**`);
             
             if (!queue.playing) {
                 try {
@@ -590,61 +648,22 @@ async function searchAndPlay(message, query) {
             }
             return;
             
+        // ===== 6. PENCARIAN JUDUL LANGSUNG (100% BEBAS COOKIES: YouTube -> SoundCloud -> Audius) =====
         } else {
-            // ===== SEARCH - TRY SPOTIFY FIRST, THEN YOUTUBE =====
-            console.log(`🔍 Searching for: ${query}`);
-            let spotifyResult = await searchSpotify(query);
-            
-            if (spotifyResult) {
-                const youtubeInfo = await getYouTubeStreamForSpotify(spotifyResult.title);
-                if (youtubeInfo) {
-                    songInfo = {
-                        title: spotifyResult.title,
-                        url: youtubeInfo.youtubeUrl,
-                        duration: formatDuration(spotifyResult.duration),
-                        thumbnail: spotifyResult.thumbnail,
-                        channel: spotifyResult.channel,
-                        requestedBy: message.author.id,
-                        source: "Spotify"
-                    };
-                } else {
-                    // Fallback ke YouTube search
-                    console.log("Spotify found but no YouTube stream, searching YouTube...");
-                    const searched = await play.search(query, { limit: 1 });
-                    if (!searched || searched.length === 0) {
-                        return loadingMsg.edit("❌ Tidak ditemukan hasil untuk pencarian tersebut.");
-                    }
-                    
-                    const video = searched[0];
-                    songInfo = {
-                        title: video.title,
-                        url: video.url,
-                        duration: formatDuration(video.durationInSec),
-                        thumbnail: video.thumbnails[0]?.url || "",
-                        channel: video.channel?.name || "Unknown",
-                        requestedBy: message.author.id,
-                        source: "YouTube"
-                    };
-                }
-            } else {
-                // Search YouTube jika Spotify gagal
-                console.log("Spotify search failed, searching YouTube...");
-                const searched = await play.search(query, { limit: 1 });
-                if (!searched || searched.length === 0) {
-                    return loadingMsg.edit("❌ Tidak ditemukan hasil untuk pencarian tersebut.");
-                }
-                
-                const video = searched[0];
-                songInfo = {
-                    title: video.title,
-                    url: video.url,
-                    duration: formatDuration(video.durationInSec),
-                    thumbnail: video.thumbnails[0]?.url || "",
-                    channel: video.channel?.name || "Unknown",
-                    requestedBy: message.author.id,
-                    source: "YouTube"
-                };
+            console.log(`🔍 Searching cookie-free multi-source for: ${query}`);
+            const found = await searchTrackMultiSource(query);
+            if (!found) {
+                return loadingMsg.edit("❌ Tidak ditemukan lagu untuk pencarian tersebut. Coba pakai judul/artis yang lebih spesifik.");
             }
+            songInfo = {
+                ...found,
+                requestedBy: message.author.id,
+                searchQuery: query
+            };
+        }
+
+        if (!songInfo) {
+            return loadingMsg.edit("❌ Lagu tidak ditemukan.");
         }
         
         queue.songs.push(songInfo);
@@ -739,6 +758,7 @@ async function setupConnection(message, voiceChannel) {
         player.on(AudioPlayerStatus.Idle, () => {
             const currentQueue = queues.get(guildId);
             if (!currentQueue || currentQueue.player !== player) return;
+            runQueueResourceCleanup(currentQueue);
             if (currentQueue.loop) {
                 playSong(guildId, currentQueue.songs[0]);
             } else {
@@ -754,6 +774,7 @@ async function setupConnection(message, voiceChannel) {
         player.on('error', error => {
             console.error('Player error:', error.message);
             const currentQueue = queues.get(guildId);
+            runQueueResourceCleanup(currentQueue);
             if (currentQueue?.textChannel) {
                 currentQueue.textChannel.send(`❌ Audio player error: ${error.message}`).catch(() => {});
             }
@@ -773,6 +794,7 @@ async function setupConnection(message, voiceChannel) {
                     ]);
                 } catch (error) {
                     console.error('Reconnection failed:', error.message);
+                    runQueueResourceCleanup(currentQueue);
                     queues.delete(guildId);
                     if (isStayActive(guildId)) {
                         resumeStayAfterMusic(guildId);
@@ -787,6 +809,7 @@ async function setupConnection(message, voiceChannel) {
 
             connection.on(VoiceConnectionStatus.Destroyed, () => {
                 console.log('🔴 Voice connection destroyed');
+                runQueueResourceCleanup(queues.get(guildId));
                 queues.delete(guildId);
             });
         }
@@ -803,16 +826,16 @@ async function setupConnection(message, voiceChannel) {
     }
 }
 
-// Help embed - DIPERBARUI DENGAN SPOTIFY SUPPORT
+// Help embed - MULTI-SOURCE COOKIE-FREE
 function createMusicHelpEmbed() {
     return new Discord.MessageEmbed()
         .setColor("#9b59b6")
         .setTitle("🎵 Music Bot Commands")
-        .setDescription("Daftar perintah music bot - Support YouTube & Spotify!")
+        .setDescription("Daftar perintah music bot — 100% tanpa cookies/akun pribadi (YouTube, SoundCloud, Audius, Spotify link)!")
         .addFields(
             { 
                 name: "▶️ Play", 
-                value: "`!play <judul/url>` - Putar musik dari YouTube/Spotify\n`!p <judul/url>` - Shortcut\n\n**Spotify Support:**\n• Link: `https://open.spotify.com/track/{id}`\n• URI: `spotify:track:{id}`\n• Search: `!play (search query)` - bot akan cari di Spotify dulu" 
+                value: "`!play <judul/url>` - Cari lagu langsung atau putar link YouTube / SoundCloud / Spotify / audio langsung\n`!p <judul/url>` - Shortcut\n\n**Auto-Fallback Bebas Cookies:**\n• Cari judul: YouTube anonim dulu, otomatis fallback ke SoundCloud & Audius jika server diblokir." 
             },
             { 
                 name: "⏸️ Pause & Resume", 
@@ -835,20 +858,21 @@ function createMusicHelpEmbed() {
                 value: "`!shuffle` - Acak urutan queue\n`!remove <nomor>` - Hapus lagu dari queue\n`!clear` - Hapus semua queue\n`!stay` / `stay` - Stay di voice 24/7 selamanya\n`!stay status` - Cek status stay 24/7\n`!stay off` / `!unstay` - Matikan stay & keluar\n`!leave` / `!dc` - Bot keluar dari voice" 
             }
         )
-        .setFooter({ text: "🎧 Enjoy the music! | Support Spotify & YouTube" });
+        .setFooter({ text: "🎧 Cookie-Free Music | YouTube, SoundCloud, Audius & Spotify" });
 }
 
 // Handle all music commands
 async function handlePlayMusicCommand(message) {
-    const content = message.content.toLowerCase().trim();
+    const rawTrimmed = message.content.trim();
+    const content = rawTrimmed.toLowerCase();
     const args = content.split(/\s+/);
     const command = args[0];
-    const query = message.content.slice(command.length).trim();
+    const query = rawTrimmed.slice(command.length).trim();
     
     // Play command
     if (["!play", "!p"].includes(command)) {
         if (!query) {
-            return message.reply("❌ Masukkan judul lagu atau URL YouTube!\nContoh: `!play never gonna give you up`");
+            return message.reply("❌ Masukkan judul lagu atau URL (YouTube / SoundCloud / Spotify)!\nContoh: `!play never gonna give you up`");
         }
         await searchAndPlay(message, query);
         return true;
@@ -883,7 +907,8 @@ async function handlePlayMusicCommand(message) {
             return message.reply("❌ Tidak ada lagu untuk di-skip!");
         }
         const skipped = queue.songs[0];
-        queue.player.stop();
+        runQueueResourceCleanup(queue);
+        queue.player?.stop();
         message.reply(`⏭️ Skipped: **${skipped.title}**`);
         return true;
     }
@@ -893,6 +918,7 @@ async function handlePlayMusicCommand(message) {
         const queue = getQueue(message.guild.id);
         if (queue.connection) {
             queue.songs = [];
+            runQueueResourceCleanup(queue);
             queue.player?.stop();
             if (isStayActive(message.guild.id)) {
                 queues.delete(message.guild.id);
@@ -991,6 +1017,7 @@ async function handlePlayMusicCommand(message) {
     if (["!leave", "!dc", "!disconnect"].includes(command)) {
         const queue = getQueue(message.guild.id);
         const connection = queue.connection || getVoiceConnection(message.guild.id);
+        runQueueResourceCleanup(queue);
         const wasStaying = stopStay(message.guild.id, { persist: true });
         if (connection) {
             connection.destroy();
@@ -1023,6 +1050,7 @@ function cleanupMusicCache(options = {}) {
     for (const [guildId, queue] of queues.entries()) {
         const isIdleEmpty = !queue.playing && queue.songs.length === 0 && !queue.connection;
         if (isIdleEmpty) {
+            runQueueResourceCleanup(queue);
             queues.delete(guildId);
             clearedQueues += 1;
         }
@@ -1037,6 +1065,7 @@ function cleanupMusicCache(options = {}) {
         spotifyTokenExpiresAt = null;
         if (resetSpotifyAuth) {
             spotifyAuthFailed = false;
+            cleanupMusicSourcesCache();
         }
     }
 

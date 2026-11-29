@@ -16,7 +16,7 @@ Dokumentasi ini mengikuti command yang aktif di `index.js` dan folder `commands/
 
 | Command | Fungsi |
 |---|---|
-| `!play <judul/url>` / `!p <judul/url>` | Memutar lagu dari pencarian YouTube, URL YouTube, URL/URI Spotify, atau playlist. |
+| `!play <judul/url>` / `!p <judul/url>` | Cari lagu langsung atau putar link YouTube, SoundCloud, Spotify, playlist, atau audio langsung (100% bebas cookies; YouTube anonim lalu auto-fallback ke SoundCloud & Audius). |
 | `!pause` | Menjeda musik. |
 | `!resume` | Melanjutkan musik. |
 | `!skip` / `!s` | Melewati lagu yang sedang diputar. |
