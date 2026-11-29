@@ -363,7 +363,39 @@ async function run() {
     assert.strictEqual(await handleStayCommand(inactiveStatus), true);
     assert.match(inactiveStatus.replies[0], /NONAKTIF/);
 
-    // 18. A failed voice join must not become an unhandled rejection if its reply fails.
+    // 18. Running r!stay WHILE music is already playing must NOT hijack/stop the music player!
+    const activeMusicConn = mockVoice.joinVoiceChannel({
+        channelId: voiceChannel1.id,
+        guildId: guild.id,
+        adapterCreator: "adapter",
+        selfDeaf: true
+    });
+    const fakeMusicPlayer = {
+        state: { status: "playing" },
+        stopped: false,
+        stop() { this.stopped = true; this.state.status = "idle"; }
+    };
+    activeMusicConn.subscribe(fakeMusicPlayer);
+    const stayWhilePlayingMsg = createMessage("r!stay", voiceChannel1);
+    assert.strictEqual(await handleStayCommand(stayWhilePlayingMsg), true);
+    assert.strictEqual(isStayActive(guild.id), true);
+    // Wait past one full watchdog cycle (3s) to ensure watchdog never overwrites the playing music player.
+    await new Promise(resolve => setTimeout(resolve, 3200));
+    assert.strictEqual(activeMusicConn.subscriber, fakeMusicPlayer, "watchdog must NOT overwrite active music player with silencePlayer");
+    assert.strictEqual(fakeMusicPlayer.stopped, false, "music player must stay running when r!stay is activated");
+
+    // Stopping music via r!stop should now seamlessly hand voice back to stay silence keepalive.
+    const musicQueue = getQueue(guild.id);
+    musicQueue.connection = activeMusicConn;
+    musicQueue.player = fakeMusicPlayer;
+    musicQueue.songs = [{ title: "Ongoing Song" }];
+    const stopAfterStayMsg = createMessage("r!stop", voiceChannel1);
+    assert.strictEqual(await handlePlayMusicCommand(stopAfterStayMsg), true);
+    assert.notStrictEqual(activeMusicConn.subscriber, fakeMusicPlayer, "silence keepalive should resume after music stops");
+    assert.strictEqual(isStayActive(guild.id), true);
+    await handleStayCommand(createMessage("r!stay off", null));
+
+    // 19. A failed voice join must not become an unhandled rejection if its reply fails.
     failNextJoinCount = 1;
     const replyFailure = new Error("Channel is not cached");
     const failedJoinMsg = createMessage(`r!stay <#${voiceChannel1.id}>`, null, replyFailure);

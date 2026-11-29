@@ -321,8 +321,21 @@ function scheduleSilenceRestart(guildId, target) {
     }, SILENCE_RESTART_DELAY_MS);
 }
 
+function getConnectionSubscribedPlayer(connection) {
+    return connection?.state?.subscription?.player || connection?.subscriber || null;
+}
+
+function hasExternalAudioSubscription(connection, target) {
+    const subscribedPlayer = getConnectionSubscribedPlayer(connection);
+    if (!subscribedPlayer || subscribedPlayer === target.silencePlayer) {
+        return false;
+    }
+    const status = subscribedPlayer.state?.status;
+    return status !== AudioPlayerStatus.Idle;
+}
+
 function startSilenceKeepAlive(target, connection) {
-    if (target.musicActive) return;
+    if (target.musicActive || hasExternalAudioSubscription(connection, target)) return;
     stopSilenceKeepAlive(target);
 
     const guildId = target.guild.id;
@@ -412,11 +425,15 @@ async function ensureStayConnection(guildId, target) {
         return;
     }
 
-    if (!target.musicActive) {
-        const connection = getVoiceConnection(guildId);
-        if (connection && connection.state.status === STATUS_READY) {
-            const hasSubscription = Boolean(connection.state?.subscription || connection.subscriber);
-            if (!target.silencePlayer || !hasSubscription) {
+    const connection = getVoiceConnection(guildId);
+    if (connection && connection.state.status === STATUS_READY) {
+        if (hasExternalAudioSubscription(connection, target)) {
+            target.musicActive = true;
+            return;
+        }
+        if (!target.musicActive) {
+            const subscribedPlayer = getConnectionSubscribedPlayer(connection);
+            if (!target.silencePlayer || subscribedPlayer !== target.silencePlayer) {
                 startSilenceKeepAlive(target, connection);
             }
         }
@@ -694,7 +711,9 @@ async function startStay(guild, voiceChannel, botUserId, options = {}) {
     if (existingConnection?.joinConfig.channelId === voiceChannel.id) {
         monitorConnection(guild.id, target, existingConnection);
         target.lastConnectedAt = new Date().toISOString();
-        if (!existingConnection.state?.subscription) {
+        if (hasExternalAudioSubscription(existingConnection, target)) {
+            target.musicActive = true;
+        } else {
             startSilenceKeepAlive(target, existingConnection);
         }
         startWatchdog(guild.id, target);
